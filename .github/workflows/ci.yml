@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
 
 permissions:
   contents: read
@@ -49,3 +51,116 @@ jobs:
 
       - name: Build default package
         run: nix build .#default --no-link
+
+  release:
+    name: Build and publish release
+    needs: check
+    if: success() && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG_NAME: ${{ github.ref_name }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          VERSION="$(awk -F'"' '/^\[package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{print $2; exit}' Cargo.toml)"
+          if [[ -z "$VERSION" ]]; then
+            echo "::error::Could not read package version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          TAG_VERSION="${TAG_NAME#v}"
+          if [[ "$TAG_VERSION" != "$VERSION" ]]; then
+            echo "::error::Tag '$TAG_NAME' does not match Cargo.toml version '$VERSION' (expected 'v$VERSION')" >&2
+            exit 1
+          fi
+
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Restore and save Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock', 'Cargo.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          paths: |
+            ~/.cache/nix
+          gc-max-store-size-linux: 2G
+
+      - name: Build and verify static binary
+        run: |
+          STATIC_PATH="$(nix build .#static --no-link --print-out-paths)"
+          BIN="$STATIC_PATH/bin/pulsar-lobby-bot"
+          if [[ ! -x "$BIN" ]]; then
+            echo "::error::Static binary not found at $BIN" >&2
+            exit 1
+          fi
+
+          READELF_OUTPUT="$(readelf -l "$BIN")"
+          if grep -q 'INTERP' <<< "$READELF_OUTPUT"; then
+            echo "::error::Binary contains a PT_INTERP program header" >&2
+            exit 1
+          fi
+
+          if LDD_OUTPUT="$(ldd "$BIN" 2>&1)"; then
+            if ! grep -qE 'statically linked|not (a )?dynamic' <<< "$LDD_OUTPUT"; then
+              echo "::error::ldd reports dynamic dependencies:" >&2
+              printf '%s\n' "$LDD_OUTPUT" >&2
+              exit 1
+            fi
+          fi
+
+          if command -v file >/dev/null 2>&1; then
+            FILE_OUTPUT="$(file "$BIN")"
+            echo "$FILE_OUTPUT"
+            if [[ "$FILE_OUTPUT" != *static* ]]; then
+              echo "::error::file does not report a static binary" >&2
+              exit 1
+            fi
+            if [[ "$FILE_OUTPUT" != *stripped* ]]; then
+              echo "::error::file does not report a stripped binary" >&2
+              exit 1
+            fi
+          fi
+
+          echo "BIN_PATH=$BIN" >> "$GITHUB_ENV"
+
+      - name: Package static binary
+        run: |
+          ARCHIVE="pulsar-lobby-bot-${VERSION}-x86_64-linux.tar.gz"
+          mkdir -p dist
+          install -m 0755 "$BIN_PATH" dist/pulsar-lobby-bot
+          tar -C dist -czf "$ARCHIVE" pulsar-lobby-bot
+
+          if [[ "$(tar -tzf "$ARCHIVE")" != "pulsar-lobby-bot" ]]; then
+            echo "::error::Archive contains unexpected entries" >&2
+            tar -tzf "$ARCHIVE" >&2
+            exit 1
+          fi
+
+          sha256sum "$ARCHIVE" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          tar -tzf "$ARCHIVE"
+          cat SHA256SUMS
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG_NAME" \
+            "pulsar-lobby-bot-${VERSION}-x86_64-linux.tar.gz" \
+            SHA256SUMS \
+            --title "pulsar-lobby-bot $TAG_NAME" \
+            --generate-notes \
+            --verify-tag
