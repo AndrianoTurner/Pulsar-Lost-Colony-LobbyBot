@@ -1,362 +1,628 @@
-use std::{
-    io::ErrorKind,
-    num::NonZeroU64,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{fmt, num::NonZeroU64, time::Duration};
 
-use crate::error::{DiscordError, DiscordResult};
-use reqwest::{Client, StatusCode, header::RETRY_AFTER};
-use serde::{Deserialize, Serialize};
+use crate::{
+    error::{DiscordAction, DiscordError, DiscordResult},
+    lobby::{FOOTER_PREFIX, Region},
+};
+use reqwest::{
+    Client, Method, StatusCode,
+    header::{AUTHORIZATION, HeaderValue, RETRY_AFTER},
+};
 use serde_json::Value;
-use tokio::{fs, time::sleep};
+use tokio::{task::JoinSet, time::sleep};
 use tracing::{info, warn};
 
 const API: &str = "https://discord.com/api";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", content = "message_id", rename_all = "snake_case")]
-enum State {
-    New,
-    Pending,
-    Published(NonZeroU64),
-}
-
-struct Webhook {
-    id: NonZeroU64,
-    token: String,
-}
-
-impl Webhook {
-    fn parse(raw: &str) -> Option<Self> {
-        let path = raw.strip_prefix("https://discord.com/api/")?;
-        let path = path.strip_prefix("v10/").unwrap_or(path);
-        let path = path.strip_prefix("webhooks/")?;
-
-        let (id, token) = path.split_once('/')?;
-
-        let valid_token = !token.is_empty()
-            && token != "."
-            && token != ".."
-            && token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'));
-
-        if id.is_empty()
-            || id.starts_with('0')
-            || !id.bytes().all(|b| b.is_ascii_digit())
-            || !valid_token
-        {
-            return None;
-        }
-
-        Some(Self {
-            id: id.parse().ok()?,
-            token: token.to_owned(),
-        })
-    }
-
-    fn url(&self, api_base: &str, suffix: &str) -> String {
-        format!("{api_base}/webhooks/{}/{}{suffix}", self.id, self.token)
-    }
-}
+const USER_AGENT: &str = concat!(
+    "DiscordBot (https://github.com/AndrianoTurner/Pulsar-Lost-Colony-LobbyBot, ",
+    env!("CARGO_PKG_VERSION"),
+    ")"
+);
+const MAX_ATTEMPTS: u8 = 5;
+const MAX_DELETE_RECOVERIES: u8 = 5;
+const RETRY_START: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+const MIN_RETRY_AFTER: Duration = Duration::from_millis(100);
 
 pub struct Discord {
+    api: Api,
+    bot_user_id: Option<NonZeroU64>,
+    channels: Vec<ChannelPublisher>,
+}
+
+impl fmt::Debug for Discord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Discord")
+            .field(
+                "channel_ids",
+                &self
+                    .channels
+                    .iter()
+                    .map(|channel| channel.channel_id)
+                    .collect::<Vec<_>>(),
+            )
+            .field("bot_user_id", &self.bot_user_id)
+            .field(
+                "message_ids",
+                &self
+                    .channels
+                    .iter()
+                    .map(|channel| channel.message_id)
+                    .collect::<Vec<_>>(),
+            )
+            .field("auth", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+struct Api {
     client: Client,
-    webhook: Webhook,
-    path: PathBuf,
-    state: State,
-    api_base: String,
+    auth: HeaderValue,
+    base: String,
+    retry_start: Duration,
+}
+
+struct ChannelPublisher {
+    channel_id: NonZeroU64,
+    message_id: Option<NonZeroU64>,
+    needs_pin: bool,
+    must_reconcile: bool,
+}
+
+enum EditOutcome {
+    Edited,
+    Deleted,
+}
+
+enum CreateOutcome {
+    Created(NonZeroU64),
+    RateLimited { wait: Duration },
+    Ambiguous,
 }
 
 impl Discord {
-    pub async fn new(webhook: &str, directory: &Path) -> DiscordResult<Self> {
-        Self::new_with_base(webhook, directory, API).await
+    pub fn new(token: &str, channel_ids: &[NonZeroU64]) -> DiscordResult<Self> {
+        Self::new_with_base(token, channel_ids, API)
     }
 
-    async fn new_with_base(webhook: &str, directory: &Path, api_base: &str) -> DiscordResult<Self> {
-        let webhook = Webhook::parse(webhook).ok_or(DiscordError::InvalidWebhook)?;
+    fn new_with_base(token: &str, channel_ids: &[NonZeroU64], base: &str) -> DiscordResult<Self> {
+        if channel_ids.is_empty() {
+            return Err(DiscordError::NoChannels);
+        }
+
+        let auth = HeaderValue::from_str(&format!("Bot {token}"))
+            .map_err(|_| DiscordError::InvalidToken)?;
 
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!(
-                "DiscordBot (pulsar-lobby-bot, ",
-                env!("CARGO_PKG_VERSION"),
-                ")"
-            ))
+            .user_agent(USER_AGENT)
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|_| DiscordError::ClientInit)?;
 
-        let path = directory.join(format!("{}.json", webhook.id));
-
-        let state = match fs::read(&path).await {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|source| DiscordError::StateParse {
-                    path: path.clone(),
-                    source,
-                })?
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => State::New,
-            Err(source) => return Err(DiscordError::StateRead { path, source }),
-        };
+        let channels = channel_ids
+            .iter()
+            .copied()
+            .map(ChannelPublisher::new)
+            .collect();
 
         Ok(Self {
-            client,
-            webhook,
-            path,
-            state,
-            api_base: api_base.to_owned(),
+            api: Api {
+                client,
+                auth,
+                base: base.to_owned(),
+                retry_start: RETRY_START,
+            },
+            bot_user_id: None,
+            channels,
         })
     }
 
-    async fn save(&mut self, state: State) -> DiscordResult<()> {
-        let temp = self.path.with_extension("tmp");
+    pub async fn publish(&mut self, payload: &Value) -> DiscordResult<()> {
+        let bot_id = self.resolve_bot_user_id().await?;
+        let channels = std::mem::take(&mut self.channels);
+        let total = channels.len();
+        let mut tasks = JoinSet::new();
 
-        let bytes =
-            serde_json::to_vec(&state).map_err(|source| DiscordError::StateSerialize { source })?;
+        for (index, mut channel) in channels.into_iter().enumerate() {
+            let api = self.api.clone();
+            let payload = payload.clone();
+            tasks.spawn(async move {
+                let result = channel.publish(&api, bot_id, &payload).await;
+                (index, channel, result)
+            });
+        }
 
-        fs::write(&temp, bytes)
-            .await
-            .map_err(|source| DiscordError::StateIo {
-                context: format!(
-                    "cannot write Discord message state file {}; check that the service can write to the state directory and that disk space is available",
-                    temp.display()
-                ),
-                source,
-            })?;
+        let mut completed = Vec::with_capacity(total);
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((index, channel, result)) => {
+                    if let Err(error) = result {
+                        warn!(
+                            channel_id = channel.channel_id.get(),
+                            error = %error,
+                            "Discord channel update failed; will retry on a later cycle"
+                        );
+                    }
+                    completed.push((index, channel));
+                }
+                Err(error) => {
+                    warn!(%error, "Discord channel task failed");
+                }
+            }
+        }
 
-        fs::File::open(&temp)
-            .await
-            .map_err(|source| DiscordError::StateIo {
-                context: format!(
-                    "cannot reopen Discord message state temp file {}",
-                    temp.display()
-                ),
-                source,
-            })?
-            .sync_all()
-            .await
-            .map_err(|source| DiscordError::StateIo {
-                context: format!(
-                    "cannot flush Discord message state temp file {} to disk",
-                    temp.display()
-                ),
-                source,
-            })?;
-
-        fs::rename(&temp, &self.path)
-            .await
-            .map_err(|source| DiscordError::StateIo {
-                context: format!(
-                    "cannot replace Discord message state file {}; check that the service can write to the state directory",
-                    self.path.display()
-                ),
-                source,
-            })?;
-
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| DiscordError::StatePathHasNoParent {
-                path: self.path.clone(),
-            })?;
-
-        fs::File::open(parent)
-            .await
-            .map_err(|source| DiscordError::StateIo {
-                context: format!(
-                    "cannot open Discord state directory {} to flush the state file",
-                    parent.display()
-                ),
-                source,
-            })?
-            .sync_all()
-            .await
-            .map_err(|source| DiscordError::StateIo {
-                context: format!(
-                    "cannot flush Discord state directory {} to disk",
-                    parent.display()
-                ),
-                source,
-            })?;
-
-        self.state = state;
-
+        completed.sort_unstable_by_key(|(index, _)| *index);
+        self.channels = completed.into_iter().map(|(_, channel)| channel).collect();
         Ok(())
     }
 
-    pub async fn publish(&mut self, payload: Value) -> DiscordResult<()> {
-        let mut delay = Duration::from_secs(1);
-
-        loop {
-            let done = match self.state {
-                State::Pending => {
-                    return Err(DiscordError::PendingOutcomeUnknown {
-                        path: self.path.clone(),
-                    });
-                }
-                State::New => self.publish_new(&payload, &mut delay).await?,
-                State::Published(id) => self.edit_published(id, &payload, &mut delay).await?,
-            };
-
-            if done {
-                return Ok(());
-            }
+    async fn resolve_bot_user_id(&mut self) -> DiscordResult<NonZeroU64> {
+        if let Some(id) = self.bot_user_id {
+            return Ok(id);
         }
-    }
-
-    async fn publish_new(&mut self, payload: &Value, delay: &mut Duration) -> DiscordResult<bool> {
-        // Persist before sending so an ambiguous POST never creates a duplicate.
-        self.save(State::Pending).await?;
-        let result = self
-            .client
-            .post(self.webhook.url(&self.api_base, "?wait=true"))
-            .json(payload)
-            .send()
-            .await;
-
-        let response = match result {
-            Ok(response) => response,
-            Err(error) if error.is_connect() => {
-                self.save(State::New).await?;
-
-                warn!(
-                    delay_secs = delay.as_secs(),
-                    "Discord webhook connection failed; retrying"
-                );
-                sleep(*delay).await;
-                double_delay(delay);
-
-                return Ok(false);
-            }
-            Err(_) => {
-                return Err(DiscordError::PendingOutcomeUnknown {
-                    path: self.path.clone(),
-                });
-            }
-        };
-
-        let status = response.status();
-
-        if status.is_success() {
-            let Ok(id) = read_json(response).await.and_then(|body| message_id(&body)) else {
-                return Err(DiscordError::PendingOutcomeUnknown {
-                    path: self.path.clone(),
-                });
-            };
-            self.save(State::Published(id)).await?;
-            info!(message_id = id.get(), "created Discord lobby message");
-            return Ok(true);
-        }
-
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let wait = retry_after(response).await;
-            self.save(State::New).await?;
-            warn!(
-                delay_secs = wait.as_secs(),
-                "Discord webhook rate limited; retrying"
-            );
-            sleep(wait).await;
-            return Ok(false);
-        }
-
-        if status == StatusCode::REQUEST_TIMEOUT {
-            // A timed-out POST may have created the message; keep Pending for recovery.
-            return Err(DiscordError::PendingOutcomeUnknown {
-                path: self.path.clone(),
-            });
-        }
-
-        if status.is_client_error() {
-            let code = error_code(response).await;
-            self.save(State::New).await?;
-
-            return Err(match status {
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                    DiscordError::WebhookUnauthorized { status, code }
-                }
-                StatusCode::NOT_FOUND => DiscordError::WebhookNotFound { code },
-                _ => DiscordError::MessageRejected { status, code },
-            });
-        }
-
-        Err(DiscordError::PendingOutcomeUnknown {
-            path: self.path.clone(),
-        })
-    }
-
-    async fn edit_published(
-        &mut self,
-        id: NonZeroU64,
-        payload: &Value,
-        delay: &mut Duration,
-    ) -> DiscordResult<bool> {
-        let result = self
-            .client
-            .patch(self.webhook.url(&self.api_base, &format!("/messages/{id}")))
-            .json(payload)
-            .send()
-            .await;
-
-        let Ok(response) = result else {
-            warn!(
-                delay_secs = delay.as_secs(),
-                "Discord webhook edit failed; retrying"
-            );
-            sleep(*delay).await;
-            double_delay(delay);
-            return Ok(false);
-        };
-
-        let status = response.status();
-
-        if status.is_success() {
-            info!(message_id = id.get(), "edited Discord lobby message");
-            return Ok(true);
-        }
-
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let wait = retry_after(response).await;
-            warn!(
-                delay_secs = wait.as_secs(),
-                "Discord webhook rate limited; retrying"
-            );
-            sleep(wait).await;
-            return Ok(false);
-        }
-
-        if status == StatusCode::NOT_FOUND {
-            let code = error_code(response).await;
-            if code == Some(10008) {
-                warn!(
-                    message_id = id.get(),
-                    "Discord message was deleted; creating a replacement"
-                );
-                self.save(State::New).await?;
-                return Ok(false);
-            }
-            return Err(DiscordError::EditNotFound { code });
-        }
-
-        if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
-            warn!(
-                delay_secs = delay.as_secs(),
-                "Discord webhook edit failed; retrying"
-            );
-            sleep(*delay).await;
-            double_delay(delay);
-            return Ok(false);
-        }
-
-        let code = error_code(response).await;
-        Err(DiscordError::EditRejected { status, code })
+        let url = format!("{}/users/@me", self.api.base);
+        let value = self.api.fetch_json(&url, DiscordAction::ResolveBot).await?;
+        let id = bot_user_id(&value)?;
+        self.bot_user_id = Some(id);
+        Ok(id)
     }
 }
 
+impl ChannelPublisher {
+    fn new(channel_id: NonZeroU64) -> Self {
+        Self {
+            channel_id,
+            message_id: None,
+            needs_pin: false,
+            must_reconcile: true,
+        }
+    }
+
+    async fn publish(
+        &mut self,
+        api: &Api,
+        bot_id: NonZeroU64,
+        payload: &Value,
+    ) -> DiscordResult<()> {
+        let mut delay = api.retry_start;
+        let mut create_failures: u8 = 0;
+        let mut delete_recoveries: u8 = 0;
+
+        loop {
+            if self.must_reconcile {
+                self.reconcile(api, bot_id).await?;
+                self.must_reconcile = false;
+            }
+
+            if let Some(id) = self.message_id {
+                if self.needs_pin {
+                    api.pin_message(self.channel_id, id).await?;
+                    self.needs_pin = false;
+                }
+                match api.edit_message(self.channel_id, id, payload).await? {
+                    EditOutcome::Edited => return Ok(()),
+                    EditOutcome::Deleted => {
+                        self.message_id = None;
+                        self.needs_pin = false;
+                        self.must_reconcile = true;
+                        delete_recoveries += 1;
+                        if delete_recoveries >= MAX_DELETE_RECOVERIES {
+                            return Err(DiscordError::RetryExhausted {
+                                action: DiscordAction::EditMessage,
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            match api.post_message(self.channel_id, payload).await? {
+                CreateOutcome::Created(id) => {
+                    self.message_id = Some(id);
+                    self.needs_pin = true;
+                    api.pin_message(self.channel_id, id).await?;
+                    self.needs_pin = false;
+                    info!(
+                        channel_id = self.channel_id.get(),
+                        message_id = id.get(),
+                        "created Discord lobby message"
+                    );
+                    return Ok(());
+                }
+                CreateOutcome::RateLimited { wait } => {
+                    create_failures += 1;
+                    if create_failures >= MAX_ATTEMPTS {
+                        return Err(DiscordError::RetryExhausted {
+                            action: DiscordAction::CreateMessage,
+                        });
+                    }
+                    warn!(
+                        channel_id = self.channel_id.get(),
+                        delay_secs = wait.as_secs(),
+                        "Discord message creation rate limited; retrying"
+                    );
+                    sleep(wait).await;
+                }
+                CreateOutcome::Ambiguous => {
+                    create_failures += 1;
+                    self.must_reconcile = true;
+                    if create_failures >= MAX_ATTEMPTS {
+                        return Err(DiscordError::RetryExhausted {
+                            action: DiscordAction::CreateMessage,
+                        });
+                    }
+                    warn!(
+                        channel_id = self.channel_id.get(),
+                        delay_secs = delay.as_secs(),
+                        "Discord message creation outcome is ambiguous; reconciling before retrying"
+                    );
+                    sleep(delay).await;
+                    double_delay(&mut delay);
+                }
+            }
+        }
+    }
+
+    async fn reconcile(&mut self, api: &Api, bot_id: NonZeroU64) -> DiscordResult<()> {
+        let pins_url = api.channel_url(self.channel_id, "/pins");
+        let pins = api.fetch_json(&pins_url, DiscordAction::ReadPins).await?;
+        if let Some(id) = find_status_message(&pins, bot_id, DiscordAction::ReadPins)? {
+            self.message_id = Some(id);
+            self.needs_pin = false;
+            info!(
+                channel_id = self.channel_id.get(),
+                message_id = id.get(),
+                "adopted pinned Discord lobby message"
+            );
+            return Ok(());
+        }
+
+        let history_url = api.channel_url(self.channel_id, "/messages?limit=100");
+        let recent = api
+            .fetch_json(&history_url, DiscordAction::ReadHistory)
+            .await?;
+        if let Some(id) = find_status_message(&recent, bot_id, DiscordAction::ReadHistory)? {
+            self.message_id = Some(id);
+            self.needs_pin = true;
+            info!(
+                channel_id = self.channel_id.get(),
+                message_id = id.get(),
+                "adopted recent Discord lobby message"
+            );
+            return Ok(());
+        }
+
+        self.message_id = None;
+        self.needs_pin = false;
+        Ok(())
+    }
+}
+
+impl Api {
+    fn request(&self, method: Method, url: String) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, url)
+            .header(AUTHORIZATION, self.auth.clone())
+    }
+
+    fn channel_url(&self, channel_id: NonZeroU64, suffix: &str) -> String {
+        format!("{}/channels/{channel_id}{suffix}", self.base)
+    }
+
+    async fn fetch_json(&self, url: &str, action: DiscordAction) -> DiscordResult<Value> {
+        let mut delay = self.retry_start;
+        let mut failures: u8 = 0;
+
+        loop {
+            let result = self.request(Method::GET, url.to_owned()).send().await;
+            let Ok(response) = result else {
+                record_failure(&mut failures, action)?;
+                warn!(
+                    delay_secs = delay.as_secs(),
+                    "Discord request failed; retrying"
+                );
+                sleep(delay).await;
+                double_delay(&mut delay);
+                continue;
+            };
+
+            let status = response.status();
+            if status.is_success() {
+                return read_json(response).await;
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let wait = retry_after(response).await;
+                record_failure(&mut failures, action)?;
+                warn!(
+                    delay_secs = wait.as_secs(),
+                    "Discord request rate limited; retrying"
+                );
+                sleep(wait).await;
+                continue;
+            }
+            if status == StatusCode::UNAUTHORIZED {
+                let code = error_code(response).await;
+                return Err(DiscordError::Unauthorized { status, code });
+            }
+            if status == StatusCode::FORBIDDEN {
+                let code = error_code(response).await;
+                return Err(DiscordError::PermissionDenied {
+                    action,
+                    status,
+                    code,
+                });
+            }
+            if status == StatusCode::NOT_FOUND {
+                let code = error_code(response).await;
+                if code == Some(10003) {
+                    return Err(DiscordError::ChannelNotFound { code });
+                }
+                return Err(DiscordError::RecoveryRejected {
+                    action,
+                    status,
+                    code,
+                });
+            }
+            if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+                record_failure(&mut failures, action)?;
+                warn!(
+                    delay_secs = delay.as_secs(),
+                    "Discord request failed; retrying"
+                );
+                sleep(delay).await;
+                double_delay(&mut delay);
+                continue;
+            }
+
+            let code = error_code(response).await;
+            return Err(DiscordError::RecoveryRejected {
+                action,
+                status,
+                code,
+            });
+        }
+    }
+
+    async fn edit_message(
+        &self,
+        channel_id: NonZeroU64,
+        message_id: NonZeroU64,
+        payload: &Value,
+    ) -> DiscordResult<EditOutcome> {
+        let url = self.channel_url(channel_id, &format!("/messages/{message_id}"));
+        let mut delay = self.retry_start;
+        let mut failures: u8 = 0;
+
+        loop {
+            let result = self
+                .request(Method::PATCH, url.clone())
+                .json(payload)
+                .send()
+                .await;
+            let Ok(response) = result else {
+                record_failure(&mut failures, DiscordAction::EditMessage)?;
+                warn!(
+                    channel_id = channel_id.get(),
+                    message_id = message_id.get(),
+                    delay_secs = delay.as_secs(),
+                    "Discord message edit failed; retrying"
+                );
+                sleep(delay).await;
+                double_delay(&mut delay);
+                continue;
+            };
+
+            let status = response.status();
+            if status.is_success() {
+                info!(
+                    channel_id = channel_id.get(),
+                    message_id = message_id.get(),
+                    "edited Discord lobby message"
+                );
+                return Ok(EditOutcome::Edited);
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let wait = retry_after(response).await;
+                record_failure(&mut failures, DiscordAction::EditMessage)?;
+                warn!(
+                    channel_id = channel_id.get(),
+                    message_id = message_id.get(),
+                    delay_secs = wait.as_secs(),
+                    "Discord message edit rate limited; retrying"
+                );
+                sleep(wait).await;
+                continue;
+            }
+            if status == StatusCode::NOT_FOUND {
+                let code = error_code(response).await;
+                if code == Some(10008) {
+                    warn!(
+                        channel_id = channel_id.get(),
+                        message_id = message_id.get(),
+                        "Discord message was deleted; reconciling before creating a replacement"
+                    );
+                    return Ok(EditOutcome::Deleted);
+                }
+                if code == Some(10003) {
+                    return Err(DiscordError::ChannelNotFound { code });
+                }
+                return Err(DiscordError::EditNotFound { code });
+            }
+            if status == StatusCode::UNAUTHORIZED {
+                let code = error_code(response).await;
+                return Err(DiscordError::Unauthorized { status, code });
+            }
+            if status == StatusCode::FORBIDDEN {
+                let code = error_code(response).await;
+                return Err(DiscordError::PermissionDenied {
+                    action: DiscordAction::EditMessage,
+                    status,
+                    code,
+                });
+            }
+            if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+                record_failure(&mut failures, DiscordAction::EditMessage)?;
+                warn!(
+                    channel_id = channel_id.get(),
+                    message_id = message_id.get(),
+                    delay_secs = delay.as_secs(),
+                    "Discord message edit failed; retrying"
+                );
+                sleep(delay).await;
+                double_delay(&mut delay);
+                continue;
+            }
+
+            let code = error_code(response).await;
+            return Err(DiscordError::EditRejected { status, code });
+        }
+    }
+
+    async fn post_message(
+        &self,
+        channel_id: NonZeroU64,
+        payload: &Value,
+    ) -> DiscordResult<CreateOutcome> {
+        let url = self.channel_url(channel_id, "/messages");
+        let result = self.request(Method::POST, url).json(payload).send().await;
+        let Ok(response) = result else {
+            return Ok(CreateOutcome::Ambiguous);
+        };
+
+        let status = response.status();
+        if status.is_success() {
+            return match read_json(response).await.and_then(|body| message_id(&body)) {
+                Ok(id) => Ok(CreateOutcome::Created(id)),
+                Err(_) => Ok(CreateOutcome::Ambiguous),
+            };
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let wait = retry_after(response).await;
+            return Ok(CreateOutcome::RateLimited { wait });
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            let code = error_code(response).await;
+            return Err(DiscordError::Unauthorized { status, code });
+        }
+        if status == StatusCode::FORBIDDEN {
+            let code = error_code(response).await;
+            return Err(DiscordError::PermissionDenied {
+                action: DiscordAction::CreateMessage,
+                status,
+                code,
+            });
+        }
+        if status == StatusCode::NOT_FOUND {
+            let code = error_code(response).await;
+            if code == Some(10003) {
+                return Err(DiscordError::ChannelNotFound { code });
+            }
+            return Err(DiscordError::MessageRejected { status, code });
+        }
+        if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+            return Ok(CreateOutcome::Ambiguous);
+        }
+
+        let code = error_code(response).await;
+        Err(DiscordError::MessageRejected { status, code })
+    }
+
+    async fn pin_message(
+        &self,
+        channel_id: NonZeroU64,
+        message_id: NonZeroU64,
+    ) -> DiscordResult<()> {
+        let url = self.channel_url(channel_id, &format!("/pins/{message_id}"));
+        let mut delay = self.retry_start;
+        let mut failures: u8 = 0;
+
+        loop {
+            let result = self.request(Method::PUT, url.clone()).send().await;
+            let Ok(response) = result else {
+                record_failure(&mut failures, DiscordAction::PinMessage)?;
+                warn!(
+                    channel_id = channel_id.get(),
+                    message_id = message_id.get(),
+                    delay_secs = delay.as_secs(),
+                    "Discord message pin failed; retrying"
+                );
+                sleep(delay).await;
+                double_delay(&mut delay);
+                continue;
+            };
+
+            let status = response.status();
+            if status.is_success() {
+                info!(
+                    channel_id = channel_id.get(),
+                    message_id = message_id.get(),
+                    "pinned Discord lobby message"
+                );
+                return Ok(());
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let wait = retry_after(response).await;
+                record_failure(&mut failures, DiscordAction::PinMessage)?;
+                warn!(
+                    channel_id = channel_id.get(),
+                    message_id = message_id.get(),
+                    delay_secs = wait.as_secs(),
+                    "Discord message pin rate limited; retrying"
+                );
+                sleep(wait).await;
+                continue;
+            }
+            if status == StatusCode::UNAUTHORIZED {
+                let code = error_code(response).await;
+                return Err(DiscordError::Unauthorized { status, code });
+            }
+            if status == StatusCode::FORBIDDEN {
+                let code = error_code(response).await;
+                return Err(DiscordError::PermissionDenied {
+                    action: DiscordAction::PinMessage,
+                    status,
+                    code,
+                });
+            }
+            if status == StatusCode::NOT_FOUND {
+                let code = error_code(response).await;
+                if code == Some(10003) {
+                    return Err(DiscordError::ChannelNotFound { code });
+                }
+                return Err(DiscordError::PinRejected { status, code });
+            }
+            if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+                record_failure(&mut failures, DiscordAction::PinMessage)?;
+                warn!(
+                    channel_id = channel_id.get(),
+                    message_id = message_id.get(),
+                    delay_secs = delay.as_secs(),
+                    "Discord message pin failed; retrying"
+                );
+                sleep(delay).await;
+                double_delay(&mut delay);
+                continue;
+            }
+
+            let code = error_code(response).await;
+            return Err(DiscordError::PinRejected { status, code });
+        }
+    }
+}
+
+fn record_failure(failures: &mut u8, action: DiscordAction) -> DiscordResult<()> {
+    *failures += 1;
+    if *failures >= MAX_ATTEMPTS {
+        return Err(DiscordError::RetryExhausted { action });
+    }
+    Ok(())
+}
+
 fn double_delay(delay: &mut Duration) {
-    *delay = (*delay * 2).min(Duration::from_secs(30));
+    *delay = (*delay * 2).min(RETRY_MAX);
 }
 
 async fn read_json(response: reqwest::Response) -> DiscordResult<Value> {
@@ -378,6 +644,70 @@ fn message_id(body: &Value) -> DiscordResult<NonZeroU64> {
         .map_err(|source| DiscordError::InvalidMessageId { source })
 }
 
+fn bot_user_id(body: &Value) -> DiscordResult<NonZeroU64> {
+    let id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or(DiscordError::MissingBotUserId)?;
+
+    id.parse()
+        .map_err(|source| DiscordError::InvalidBotUserId { source })
+}
+
+fn find_status_message(
+    body: &Value,
+    bot_id: NonZeroU64,
+    action: DiscordAction,
+) -> DiscordResult<Option<NonZeroU64>> {
+    let messages = body.as_array().ok_or(DiscordError::UnexpectedResponse {
+        action,
+        expected: "an array of messages",
+    })?;
+
+    for message in messages {
+        if is_status_message(message, bot_id) {
+            return message_id(message).map(Some);
+        }
+    }
+
+    Ok(None)
+}
+
+fn is_status_message(message: &Value, bot_id: NonZeroU64) -> bool {
+    let Some(author_id) = message
+        .get("author")
+        .and_then(|author| author.get("id"))
+        .and_then(Value::as_str)
+        .and_then(|id| id.parse::<NonZeroU64>().ok())
+    else {
+        return false;
+    };
+
+    author_id == bot_id && has_status_marker(message)
+}
+
+fn has_status_marker(message: &Value) -> bool {
+    let Some(embeds) = message.get("embeds").and_then(Value::as_array) else {
+        return false;
+    };
+    if embeds.len() != Region::ALL.len() {
+        return false;
+    }
+
+    let titles = embeds
+        .iter()
+        .zip(Region::ALL)
+        .all(|(embed, region)| embed.get("title").and_then(Value::as_str) == Some(region.title()));
+    let footer = embeds.iter().all(|embed| {
+        embed
+            .pointer("/footer/text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.starts_with(FOOTER_PREFIX))
+    });
+
+    titles || footer
+}
+
 async fn error_code(response: reqwest::Response) -> Option<u64> {
     read_json(response).await.ok()?.get("code")?.as_u64()
 }
@@ -397,20 +727,19 @@ async fn retry_after(response: reqwest::Response) -> Duration {
     body.or(header)
         .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
         .unwrap_or(Duration::from_secs(5))
-        .max(Duration::from_secs(1))
+        .max(MIN_RETRY_AFTER)
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::VecDeque,
         fmt::Write as _,
-        fs as std_fs,
-        io::{Read as _, Write as _},
+        io::{ErrorKind, Read as _, Write as _},
         net::{TcpListener, TcpStream},
-        path::Path,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicBool, Ordering},
         },
         thread::{self, JoinHandle},
     };
@@ -418,50 +747,33 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::lobby::Lobby;
 
-    const WEBHOOK_ID: &str = "123456789012345678";
-    const WEBHOOK_TOKEN: &str = "test-token";
-    const WEBHOOK_URL: &str = "https://discord.com/api/webhooks/123456789012345678/test-token";
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "pulsar-lobby-bot-{name}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std_fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std_fs::remove_dir_all(&self.0);
-        }
-    }
+    const TOKEN: &str = "test-bot-token";
+    const BOT_ID: &str = "999999999999999999";
+    const CHANNEL_A: &str = "123456789012345678";
+    const CHANNEL_B: &str = "222222222222222222";
+    const MESSAGE_A: &str = "333333333333333333";
+    const MESSAGE_B: &str = "444444444444444444";
 
     #[derive(Clone)]
     struct MockResponse {
         status: u16,
         headers: Vec<(&'static str, &'static str)>,
-        body: &'static str,
+        body: String,
     }
 
     impl MockResponse {
-        fn json(status: u16, body: &'static str) -> Self {
+        fn json(status: u16, body: impl Into<String>) -> Self {
             Self {
                 status,
                 headers: Vec::new(),
-                body,
+                body: body.into(),
             }
+        }
+
+        fn empty(status: u16) -> Self {
+            Self::json(status, "")
         }
 
         fn with_header(mut self, name: &'static str, value: &'static str) -> Self {
@@ -470,12 +782,39 @@ mod tests {
         }
     }
 
+    struct MockRoute {
+        method: &'static str,
+        target: String,
+        responses: VecDeque<MockResponse>,
+    }
+
+    fn route(
+        method: &'static str,
+        target: impl Into<String>,
+        responses: Vec<MockResponse>,
+    ) -> MockRoute {
+        MockRoute {
+            method,
+            target: target.into(),
+            responses: responses.into(),
+        }
+    }
+
     #[derive(Clone, Debug)]
     struct RecordedRequest {
         method: String,
         target: String,
+        headers: Vec<(String, String)>,
         body: String,
-        state_file: Option<String>,
+    }
+
+    impl RecordedRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key.as_str() == name)
+                .map(|(_, value)| value.as_str())
+        }
     }
 
     struct MockServer {
@@ -486,7 +825,7 @@ mod tests {
     }
 
     impl MockServer {
-        fn start(responses: Vec<MockResponse>, probe_path: Option<PathBuf>) -> Self {
+        fn start(routes: Vec<MockRoute>) -> Self {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let addr = listener.local_addr().unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -495,29 +834,30 @@ mod tests {
             let thread_requests = Arc::clone(&requests);
             let thread_stop = Arc::clone(&stop);
             let handle = thread::spawn(move || {
-                let mut next_response = responses.into_iter();
+                let mut routes = routes;
                 while !thread_stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            let Some((method, target, body)) = read_http_request(&mut stream)
+                            let Some((method, target, headers, body)) =
+                                read_http_request(&mut stream)
                             else {
                                 continue;
                             };
-                            let state_file = probe_path
-                                .as_ref()
-                                .and_then(|path| std_fs::read_to_string(path).ok());
                             thread_requests.lock().unwrap().push(RecordedRequest {
-                                method,
-                                target,
+                                method: method.clone(),
+                                target: target.clone(),
+                                headers,
                                 body,
-                                state_file,
                             });
-                            let response = next_response.next().unwrap_or(MockResponse::json(
-                                500,
-                                r#"{"error":"unexpected request"}"#,
-                            ));
+                            let response = routes
+                                .iter_mut()
+                                .find(|item| item.method == method && item.target == target)
+                                .and_then(|item| item.responses.pop_front())
+                                .unwrap_or_else(|| {
+                                    MockResponse::json(500, r#"{"error":"unexpected request"}"#)
+                                });
                             write_http_response(&mut stream, &response);
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -549,7 +889,9 @@ mod tests {
         }
     }
 
-    fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+    type HttpRequestParts = (String, String, Vec<(String, String)>, String);
+
+    fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequestParts> {
         let mut data = Vec::new();
         let mut buf = [0u8; 4096];
         let head_end = loop {
@@ -584,8 +926,14 @@ mod tests {
         let mut parts = request_line.split_whitespace();
         let method = parts.next()?.to_owned();
         let target = parts.next()?.to_owned();
+        let headers = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+            .collect();
         let body = String::from_utf8_lossy(&data[head_end..total]).into_owned();
-        Some((method, target, body))
+        Some((method, target, headers, body))
     }
 
     fn write_http_response(stream: &mut TcpStream, response: &MockResponse) {
@@ -603,73 +951,104 @@ mod tests {
         let _ = stream.flush();
     }
 
-    fn read_state(path: &Path) -> State {
-        let bytes = std_fs::read(path).unwrap();
-        serde_json::from_slice(&bytes).unwrap()
+    fn channel(id: &str) -> NonZeroU64 {
+        id.parse().unwrap()
+    }
+
+    fn bot_id() -> NonZeroU64 {
+        BOT_ID.parse().unwrap()
+    }
+
+    fn payload() -> Value {
+        Lobby::default().render("v1.2.10_1.104")
+    }
+
+    fn status_message(id: &str) -> String {
+        let embeds = payload()["embeds"].clone();
+        json!({"id": id, "author": {"id": BOT_ID}, "embeds": embeds}).to_string()
+    }
+
+    fn unrelated_message(id: &str) -> String {
+        json!({"id": id, "author": {"id": BOT_ID}, "embeds": []}).to_string()
+    }
+
+    fn messages(items: &[String]) -> String {
+        format!("[{}]", items.join(","))
+    }
+
+    fn user_route() -> MockRoute {
+        route(
+            "GET",
+            "/users/@me",
+            vec![MockResponse::json(200, format!(r#"{{"id":"{BOT_ID}"}}"#))],
+        )
+    }
+
+    fn channel_target(channel_id: &str, suffix: &str) -> String {
+        format!("/channels/{channel_id}{suffix}")
+    }
+
+    fn discord(server: &MockServer, channels: &[NonZeroU64]) -> Discord {
+        let mut discord = Discord::new_with_base(TOKEN, channels, &server.base_url).unwrap();
+        discord.api.retry_start = Duration::from_millis(5);
+        discord
+    }
+
+    fn stored_discord(server: &MockServer, message_id: &str) -> Discord {
+        let mut discord = discord(server, &[channel(CHANNEL_A)]);
+        discord.bot_user_id = Some(bot_id());
+        let publisher = discord.channels.first_mut().unwrap();
+        publisher.message_id = Some(channel(message_id));
+        publisher.must_reconcile = false;
+        publisher.needs_pin = false;
+        discord
     }
 
     #[test]
-    fn webhook_parse_accepts_valid_urls_and_rejects_invalid() {
-        let webhook = Webhook::parse(WEBHOOK_URL).unwrap();
-        assert_eq!(webhook.id.get(), 123_456_789_012_345_678);
-        assert_eq!(webhook.token, WEBHOOK_TOKEN);
+    fn status_marker_requires_own_author_and_three_embed_marker() {
+        let payload = payload();
+        let own = json!({
+            "id": MESSAGE_A,
+            "author": {"id": BOT_ID},
+            "embeds": payload["embeds"].clone()
+        });
+        assert!(is_status_message(&own, bot_id()));
 
-        let versioned =
-            Webhook::parse("https://discord.com/api/v10/webhooks/42/abc-DEF_123.~").unwrap();
-        assert_eq!(versioned.id.get(), 42);
-        assert_eq!(versioned.token, "abc-DEF_123.~");
+        let other_author = json!({
+            "id": MESSAGE_A,
+            "author": {"id": "123"},
+            "embeds": payload["embeds"].clone()
+        });
+        assert!(!is_status_message(&other_author, bot_id()));
 
-        for invalid in [
-            "http://discord.com/api/webhooks/42/token",
-            "https://example.com/api/webhooks/42/token",
-            "https://discord.com/api/webhooks/0/token",
-            "https://discord.com/api/webhooks/042/token",
-            "https://discord.com/api/webhooks/abc/token",
-            "https://discord.com/api/webhooks/42/",
-            "https://discord.com/api/webhooks//token",
-            "https://discord.com/api/webhooks/42/.",
-            "https://discord.com/api/webhooks/42/..",
-            "https://discord.com/api/webhooks/42/token/extra",
-            "https://discord.com/api/webhooks/42/token?query",
-            "https://discord.com/api/webhooks/42/bad?token",
-        ] {
-            assert!(Webhook::parse(invalid).is_none(), "accepted {invalid}");
-        }
+        let unrelated = json!({"id": MESSAGE_A, "author": {"id": BOT_ID}, "embeds": []});
+        assert!(!is_status_message(&unrelated, bot_id()));
+
+        let wrong_titles = json!({
+            "id": MESSAGE_A,
+            "author": {"id": BOT_ID},
+            "embeds": [
+                {"title": "a", "footer": {"text": "PULSAR v"}},
+                {"title": "b", "footer": {"text": "PULSAR v"}},
+                {"title": "c", "footer": {"text": "PULSAR v"}}
+            ]
+        });
+        assert!(is_status_message(&wrong_titles, bot_id()));
+
+        let no_footer = json!({
+            "id": MESSAGE_A,
+            "author": {"id": BOT_ID},
+            "embeds": [
+                {"title": "a"},
+                {"title": "b"},
+                {"title": "c"}
+            ]
+        });
+        assert!(!is_status_message(&no_footer, bot_id()));
     }
 
     #[test]
-    fn state_serde_round_trips_and_parses_manual_recovery_json() {
-        let published_id = NonZeroU64::new(123_456_789_012_345_678).unwrap();
-        for state in [State::New, State::Pending, State::Published(published_id)] {
-            let serialized = serde_json::to_string(&state).unwrap();
-            let decoded: State = serde_json::from_str(&serialized).unwrap();
-            assert_eq!(decoded, state);
-        }
-        assert_eq!(
-            serde_json::to_value(State::New).unwrap(),
-            json!({"status": "new"})
-        );
-        assert_eq!(
-            serde_json::to_value(State::Pending).unwrap(),
-            json!({"status": "pending"})
-        );
-        assert_eq!(
-            serde_json::to_value(State::Published(published_id)).unwrap(),
-            json!({"status": "published", "message_id": 123_456_789_012_345_678_u64})
-        );
-        let recovery: State =
-            serde_json::from_str(r#"{"status":"published","message_id":987654321012345678}"#)
-                .unwrap();
-        assert_eq!(
-            recovery,
-            State::Published(NonZeroU64::new(987_654_321_012_345_678).unwrap())
-        );
-        assert!(serde_json::from_str::<State>(r#"{"status":"published"}"#).is_err());
-        assert!(serde_json::from_str::<State>(r#"{"status":"unknown"}"#).is_err());
-    }
-
-    #[test]
-    fn message_id_validates_present_and_parses_string_ids() {
+    fn message_id_and_bot_user_id_validate_present_and_parse_string_ids() {
         assert_eq!(
             message_id(&json!({"id": "123456789012345678"}))
                 .unwrap()
@@ -688,26 +1067,33 @@ mod tests {
             message_id(&json!({})),
             Err(DiscordError::MissingMessageId)
         ));
+        assert_eq!(bot_user_id(&json!({"id": BOT_ID})).unwrap(), bot_id());
         assert!(matches!(
-            message_id(&json!({"id": 123})),
-            Err(DiscordError::MissingMessageId)
+            bot_user_id(&json!({})),
+            Err(DiscordError::MissingBotUserId)
+        ));
+        assert!(matches!(
+            bot_user_id(&json!({"id": "bad"})),
+            Err(DiscordError::InvalidBotUserId { .. })
         ));
     }
 
     #[tokio::test]
     async fn retry_after_prefers_body_then_header_then_fallback() {
-        let server = MockServer::start(
+        let server = MockServer::start(vec![route(
+            "GET",
+            "/",
             vec![
                 MockResponse::json(429, r#"{"retry_after":3.5}"#).with_header("Retry-After", "9"),
                 MockResponse::json(429, r#"{"retry_after":"invalid"}"#)
                     .with_header("Retry-After", "4.5"),
                 MockResponse::json(429, r"{}"),
                 MockResponse::json(429, r#"{"retry_after":0.25}"#),
+                MockResponse::json(429, r#"{"retry_after":0.01}"#),
                 MockResponse::json(429, r#"{"retry_after":"invalid"}"#)
                     .with_header("Retry-After", "nonsense"),
             ],
-            None,
-        );
+        )]);
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -717,7 +1103,8 @@ mod tests {
             Duration::from_secs_f64(3.5),
             Duration::from_secs_f64(4.5),
             Duration::from_secs(5),
-            Duration::from_secs(1),
+            Duration::from_secs_f64(0.25),
+            MIN_RETRY_AFTER,
             Duration::from_secs(5),
         ] {
             let response = client.get(server.base_url.as_str()).send().await.unwrap();
@@ -726,122 +1113,627 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publish_new_saves_pending_before_post_and_published_after_success() {
-        let directory = TempDir::new("publish-new");
-        let state_path = directory.path().join(format!("{WEBHOOK_ID}.json"));
-        let server = MockServer::start(
-            vec![MockResponse::json(200, r#"{"id":"987654321012345678"}"#)],
-            Some(state_path.clone()),
-        );
-        let mut discord = Discord::new_with_base(WEBHOOK_URL, directory.path(), &server.base_url)
-            .await
-            .unwrap();
-        discord.publish(json!({"content": "hello"})).await.unwrap();
+    async fn publish_uses_bot_auth_user_agent_and_redacts_token_and_creates_message() {
+        let server = MockServer::start(vec![
+            user_route(),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/pins"),
+                vec![MockResponse::json(200, "[]")],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/messages?limit=100"),
+                vec![MockResponse::json(200, "[]")],
+            ),
+            route(
+                "POST",
+                channel_target(CHANNEL_A, "/messages"),
+                vec![MockResponse::json(
+                    200,
+                    format!(r#"{{"id":"{MESSAGE_A}"}}"#),
+                )],
+            ),
+            route(
+                "PUT",
+                channel_target(CHANNEL_A, &format!("/pins/{MESSAGE_A}")),
+                vec![MockResponse::empty(204)],
+            ),
+        ]);
+        let mut discord = discord(&server, &[channel(CHANNEL_A)]);
+        let debug = format!("{discord:?}");
+        assert!(!debug.contains(TOKEN));
+        assert!(debug.contains("<redacted>"));
+
+        let payload = payload();
+        discord.publish(&payload).await.unwrap();
 
         let requests = server.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/users/@me");
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].target, channel_target(CHANNEL_A, "/pins"));
         assert_eq!(
-            requests[0].target,
-            format!("/webhooks/{WEBHOOK_ID}/{WEBHOOK_TOKEN}?wait=true")
+            requests[2].target,
+            channel_target(CHANNEL_A, "/messages?limit=100")
         );
-        assert!(requests[0].body.contains("hello"));
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(requests[3].target, channel_target(CHANNEL_A, "/messages"));
+        assert_eq!(requests[4].method, "PUT");
         assert_eq!(
-            serde_json::from_str::<State>(requests[0].state_file.as_deref().unwrap()).unwrap(),
-            State::Pending
+            requests[4].target,
+            channel_target(CHANNEL_A, &format!("/pins/{MESSAGE_A}"))
         );
-        assert_eq!(
-            read_state(&state_path),
-            State::Published(NonZeroU64::new(987_654_321_012_345_678).unwrap())
-        );
+
+        let expected_auth = format!("Bot {TOKEN}");
+        for request in &requests {
+            assert_eq!(
+                request.header("authorization"),
+                Some(expected_auth.as_str())
+            );
+            assert_eq!(request.header("user-agent"), Some(USER_AGENT));
+        }
+
+        let posted: Value = serde_json::from_str(&requests[3].body).unwrap();
+        assert_eq!(posted["allowed_mentions"], json!({"parse": []}));
+        assert_eq!(posted["embeds"].as_array().unwrap().len(), 3);
+        assert_eq!(discord.channels[0].message_id, Some(channel(MESSAGE_A)));
     }
 
     #[tokio::test]
-    async fn edit_not_found_without_unknown_message_keeps_published_state() {
-        for (body, expected_code) in [(r#"{"code":10015}"#, Some(10015)), (r"{}", None)] {
-            let directory = TempDir::new("edit-not-found");
-            let state_path = directory.path().join(format!("{WEBHOOK_ID}.json"));
-            std_fs::write(&state_path, r#"{"status":"published","message_id":111}"#).unwrap();
-            let server = MockServer::start(
-                vec![MockResponse::json(404, body)],
-                Some(state_path.clone()),
-            );
-            let mut discord =
-                Discord::new_with_base(WEBHOOK_URL, directory.path(), &server.base_url)
-                    .await
-                    .unwrap();
-            let error = discord
-                .publish(json!({"content": "hello"}))
-                .await
-                .unwrap_err();
-            assert!(matches!(
-                error,
-                DiscordError::EditNotFound { code } if code == expected_code
-            ));
-            let requests = server.requests();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].method, "PATCH");
-            assert_eq!(
-                requests[0].target,
-                format!("/webhooks/{WEBHOOK_ID}/{WEBHOOK_TOKEN}/messages/111")
-            );
-            assert_eq!(
-                read_state(&state_path),
-                State::Published(NonZeroU64::new(111).unwrap())
-            );
+    async fn unauthorized_error_redacts_token() {
+        let server = MockServer::start(vec![route(
+            "GET",
+            "/users/@me",
+            vec![MockResponse::json(401, r#"{"code":0}"#)],
+        )]);
+        let mut discord = discord(&server, &[channel(CHANNEL_A)]);
+        let error = discord.publish(&payload()).await.unwrap_err();
+        assert!(matches!(error, DiscordError::Unauthorized { .. }));
+        let text = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(!text.contains(TOKEN));
+        assert!(!debug.contains(TOKEN));
+        let mut source = std::error::Error::source(&error);
+        while let Some(current) = source {
+            let mut detail = String::new();
+            write!(&mut detail, "{current}").unwrap();
+            assert!(!detail.contains(TOKEN));
+            source = current.source();
         }
     }
 
     #[tokio::test]
-    async fn edit_404_unknown_message_saves_new_then_creates_replacement() {
-        let directory = TempDir::new("edit-unknown-message");
-        let state_path = directory.path().join(format!("{WEBHOOK_ID}.json"));
-        std_fs::write(&state_path, r#"{"status":"published","message_id":111}"#).unwrap();
-        let server = MockServer::start(
-            vec![
-                MockResponse::json(404, r#"{"code":10008,"message":"Unknown Message"}"#),
-                MockResponse::json(200, r#"{"id":"222222222222222222"}"#),
-            ],
-            Some(state_path.clone()),
-        );
-        let mut discord = Discord::new_with_base(WEBHOOK_URL, directory.path(), &server.base_url)
-            .await
-            .unwrap();
-        let payload = json!({"content": "hello"});
-        let mut delay = Duration::from_secs(1);
-        let edited = discord
-            .edit_published(NonZeroU64::new(111).unwrap(), &payload, &mut delay)
-            .await
-            .unwrap();
-        assert!(!edited);
-        assert_eq!(read_state(&state_path), State::New);
-        let first = server.requests();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].method, "PATCH");
-        assert_eq!(
-            first[0].target,
-            format!("/webhooks/{WEBHOOK_ID}/{WEBHOOK_TOKEN}/messages/111")
-        );
-        assert_eq!(
-            serde_json::from_str::<State>(first[0].state_file.as_deref().unwrap()).unwrap(),
-            State::Published(NonZeroU64::new(111).unwrap())
-        );
+    async fn startup_adopts_pinned_status_message() {
+        let pinned = messages(&[unrelated_message("999"), status_message(MESSAGE_A)]);
+        let server = MockServer::start(vec![
+            user_route(),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/pins"),
+                vec![MockResponse::json(200, pinned)],
+            ),
+            route(
+                "PATCH",
+                channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}")),
+                vec![MockResponse::json(200, status_message(MESSAGE_A))],
+            ),
+        ]);
+        let mut discord = discord(&server, &[channel(CHANNEL_A)]);
+        discord.publish(&payload()).await.unwrap();
 
-        discord.publish(payload).await.unwrap();
         let requests = server.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].target, channel_target(CHANNEL_A, "/pins"));
+        assert_eq!(requests[2].method, "PATCH");
         assert_eq!(
-            requests[1].target,
-            format!("/webhooks/{WEBHOOK_ID}/{WEBHOOK_TOKEN}?wait=true")
+            requests[2].target,
+            channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}"))
+        );
+        assert_eq!(discord.channels[0].message_id, Some(channel(MESSAGE_A)));
+    }
+
+    #[tokio::test]
+    async fn startup_adopts_history_status_message_and_pins_it() {
+        let history = messages(&[unrelated_message("999"), status_message(MESSAGE_A)]);
+        let server = MockServer::start(vec![
+            user_route(),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/pins"),
+                vec![MockResponse::json(200, "[]")],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/messages?limit=100"),
+                vec![MockResponse::json(200, history)],
+            ),
+            route(
+                "PUT",
+                channel_target(CHANNEL_A, &format!("/pins/{MESSAGE_A}")),
+                vec![MockResponse::empty(204)],
+            ),
+            route(
+                "PATCH",
+                channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}")),
+                vec![MockResponse::json(200, status_message(MESSAGE_A))],
+            ),
+        ]);
+        let mut discord = discord(&server, &[channel(CHANNEL_A)]);
+        discord.publish(&payload()).await.unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[3].method, "PUT");
+        assert_eq!(
+            requests[3].target,
+            channel_target(CHANNEL_A, &format!("/pins/{MESSAGE_A}"))
+        );
+        assert_eq!(requests[4].method, "PATCH");
+        assert_eq!(
+            requests[4].target,
+            channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn edits_existing_stored_message() {
+        let server = MockServer::start(vec![route(
+            "PATCH",
+            channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}")),
+            vec![MockResponse::json(200, status_message(MESSAGE_A))],
+        )]);
+        let mut discord = stored_discord(&server, MESSAGE_A);
+        discord.publish(&payload()).await.unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "PATCH");
+        assert_eq!(
+            requests[0].target,
+            channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_404_unknown_message_reconciles_without_duplicate() {
+        let history = messages(&[status_message(MESSAGE_B)]);
+        let server = MockServer::start(vec![
+            route(
+                "PATCH",
+                channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}")),
+                vec![MockResponse::json(
+                    404,
+                    r#"{"code":10008,"message":"Unknown Message"}"#,
+                )],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/pins"),
+                vec![MockResponse::json(200, "[]")],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/messages?limit=100"),
+                vec![MockResponse::json(200, history)],
+            ),
+            route(
+                "PUT",
+                channel_target(CHANNEL_A, &format!("/pins/{MESSAGE_B}")),
+                vec![MockResponse::empty(204)],
+            ),
+            route(
+                "PATCH",
+                channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_B}")),
+                vec![MockResponse::json(200, status_message(MESSAGE_B))],
+            ),
+        ]);
+        let mut discord = stored_discord(&server, MESSAGE_A);
+        discord.publish(&payload()).await.unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 5);
+        assert!(requests.iter().all(|request| request.method != "POST"));
+        assert_eq!(requests[4].method, "PATCH");
+        assert_eq!(
+            requests[4].target,
+            channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_B}"))
+        );
+        assert_eq!(discord.channels[0].message_id, Some(channel(MESSAGE_B)));
+    }
+
+    #[tokio::test]
+    async fn patch_404_unknown_message_creates_replacement_after_empty_reconcile() {
+        let server = MockServer::start(vec![
+            route(
+                "PATCH",
+                channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}")),
+                vec![MockResponse::json(
+                    404,
+                    r#"{"code":10008,"message":"Unknown Message"}"#,
+                )],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/pins"),
+                vec![MockResponse::json(200, "[]")],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/messages?limit=100"),
+                vec![MockResponse::json(200, "[]")],
+            ),
+            route(
+                "POST",
+                channel_target(CHANNEL_A, "/messages"),
+                vec![MockResponse::json(
+                    200,
+                    format!(r#"{{"id":"{MESSAGE_B}"}}"#),
+                )],
+            ),
+            route(
+                "PUT",
+                channel_target(CHANNEL_A, &format!("/pins/{MESSAGE_B}")),
+                vec![MockResponse::empty(204)],
+            ),
+        ]);
+        let mut discord = stored_discord(&server, MESSAGE_A);
+        discord.publish(&payload()).await.unwrap();
+
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method == "POST")
+                .count(),
+            1
+        );
+        assert_eq!(discord.channels[0].message_id, Some(channel(MESSAGE_B)));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_create_reconciles_before_retrying_post() {
+        let server = MockServer::start(vec![
+            user_route(),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/pins"),
+                vec![MockResponse::json(200, "[]"), MockResponse::json(200, "[]")],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/messages?limit=100"),
+                vec![
+                    MockResponse::json(200, "[]"),
+                    MockResponse::json(200, messages(&[status_message(MESSAGE_A)])),
+                ],
+            ),
+            route(
+                "POST",
+                channel_target(CHANNEL_A, "/messages"),
+                vec![MockResponse::json(500, r#"{"message":"error"}"#)],
+            ),
+            route(
+                "PUT",
+                channel_target(CHANNEL_A, &format!("/pins/{MESSAGE_A}")),
+                vec![MockResponse::empty(204)],
+            ),
+            route(
+                "PATCH",
+                channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}")),
+                vec![MockResponse::json(200, status_message(MESSAGE_A))],
+            ),
+        ]);
+        let mut discord = discord(&server, &[channel(CHANNEL_A)]);
+        discord.publish(&payload()).await.unwrap();
+
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method == "POST")
+                .count(),
+            1
+        );
+        assert!(requests.iter().any(|request| {
+            request.method == "PATCH"
+                && request.target == channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}"))
+        }));
+        assert_eq!(discord.channels[0].message_id, Some(channel(MESSAGE_A)));
+    }
+
+    #[tokio::test]
+    async fn exhausted_ambiguous_create_still_requires_reconciliation() {
+        let mut routes = vec![user_route()];
+        routes.push(route(
+            "GET",
+            channel_target(CHANNEL_A, "/pins"),
+            (0..5).map(|_| MockResponse::json(200, "[]")).collect(),
+        ));
+        routes.push(route(
+            "GET",
+            channel_target(CHANNEL_A, "/messages?limit=100"),
+            (0..5).map(|_| MockResponse::json(200, "[]")).collect(),
+        ));
+        routes.push(route(
+            "POST",
+            channel_target(CHANNEL_A, "/messages"),
+            (0..5)
+                .map(|_| MockResponse::json(500, r#"{"message":"error"}"#))
+                .collect(),
+        ));
+        let server = MockServer::start(routes);
+        let mut discord = discord(&server, &[channel(CHANNEL_A)]);
+        let api = discord.api.clone();
+        let mut publisher = discord.channels.remove(0);
+        let error = publisher
+            .publish(&api, bot_id(), &payload())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DiscordError::RetryExhausted {
+                action: DiscordAction::CreateMessage
+            }
+        ));
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|request| request.method == "POST")
+                .count(),
+            5
+        );
+        assert_eq!(publisher.message_id, None);
+        assert!(publisher.must_reconcile);
+    }
+
+    #[tokio::test]
+    async fn retries_transient_edit_failure_and_rate_limit() {
+        let server = MockServer::start(vec![route(
+            "PATCH",
+            channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}")),
+            vec![
+                MockResponse::json(500, r#"{"message":"error"}"#),
+                MockResponse::json(429, r#"{"retry_after":0.05}"#).with_header("Retry-After", "9"),
+                MockResponse::json(200, status_message(MESSAGE_A)),
+            ],
+        )]);
+        let mut discord = stored_discord(&server, MESSAGE_A);
+        discord.publish(&payload()).await.unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|request| request.method == "PATCH"));
+    }
+
+    #[tokio::test]
+    async fn bounded_transient_retries_return_typed_error() {
+        let server = MockServer::start(vec![route(
+            "PATCH",
+            channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}")),
+            vec![
+                MockResponse::json(500, r#"{"message":"error"}"#),
+                MockResponse::json(500, r#"{"message":"error"}"#),
+                MockResponse::json(500, r#"{"message":"error"}"#),
+                MockResponse::json(500, r#"{"message":"error"}"#),
+                MockResponse::json(500, r#"{"message":"error"}"#),
+            ],
+        )]);
+        let mut discord = discord(&server, &[channel(CHANNEL_A)]);
+        let api = discord.api.clone();
+        let mut publisher = discord.channels.remove(0);
+        publisher.message_id = Some(channel(MESSAGE_A));
+        publisher.must_reconcile = false;
+        let error = publisher
+            .publish(&api, bot_id(), &payload())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DiscordError::RetryExhausted {
+                action: DiscordAction::EditMessage
+            }
+        ));
+        assert_eq!(server.requests().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn pin_permission_failure_is_typed_and_retains_created_message() {
+        let server = MockServer::start(vec![
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/pins"),
+                vec![MockResponse::json(200, "[]")],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/messages?limit=100"),
+                vec![MockResponse::json(200, "[]")],
+            ),
+            route(
+                "POST",
+                channel_target(CHANNEL_A, "/messages"),
+                vec![MockResponse::json(
+                    200,
+                    format!(r#"{{"id":"{MESSAGE_A}"}}"#),
+                )],
+            ),
+            route(
+                "PUT",
+                channel_target(CHANNEL_A, &format!("/pins/{MESSAGE_A}")),
+                vec![
+                    MockResponse::json(403, r#"{"code":50013,"message":"Missing Permissions"}"#),
+                    MockResponse::empty(204),
+                ],
+            ),
+            route(
+                "PATCH",
+                channel_target(CHANNEL_A, &format!("/messages/{MESSAGE_A}")),
+                vec![MockResponse::json(200, status_message(MESSAGE_A))],
+            ),
+        ]);
+        let mut discord = discord(&server, &[channel(CHANNEL_A)]);
+        let api = discord.api.clone();
+        let mut publisher = discord.channels.remove(0);
+        let error = publisher
+            .publish(&api, bot_id(), &payload())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DiscordError::PermissionDenied {
+                action: DiscordAction::PinMessage,
+                status: StatusCode::FORBIDDEN,
+                ..
+            }
+        ));
+        assert_eq!(publisher.message_id, Some(channel(MESSAGE_A)));
+        assert!(publisher.needs_pin);
+
+        publisher.publish(&api, bot_id(), &payload()).await.unwrap();
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method == "POST")
+                .count(),
+            1
         );
         assert_eq!(
-            serde_json::from_str::<State>(requests[1].state_file.as_deref().unwrap()).unwrap(),
-            State::Pending
+            requests
+                .iter()
+                .filter(|request| request.method == "PUT")
+                .count(),
+            2
+        );
+        assert!(!publisher.needs_pin);
+    }
+
+    #[tokio::test]
+    async fn missing_channel_is_typed_channel_not_found() {
+        let server = MockServer::start(vec![route(
+            "GET",
+            channel_target(CHANNEL_A, "/pins"),
+            vec![MockResponse::json(
+                404,
+                r#"{"code":10003,"message":"Unknown Channel"}"#,
+            )],
+        )]);
+        let mut discord = discord(&server, &[channel(CHANNEL_A)]);
+        let api = discord.api.clone();
+        let mut publisher = discord.channels.remove(0);
+        let error = publisher
+            .publish(&api, bot_id(), &payload())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            DiscordError::ChannelNotFound { code: Some(10003) }
+        ));
+        assert_eq!(publisher.message_id, None);
+        assert!(publisher.must_reconcile);
+    }
+
+    #[tokio::test]
+    async fn multi_channel_fanout_isolates_failures_and_keeps_independent_state() {
+        let server = MockServer::start(vec![
+            user_route(),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/pins"),
+                vec![
+                    MockResponse::json(403, r#"{"code":50013,"message":"Missing Access"}"#),
+                    MockResponse::json(200, "[]"),
+                ],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/messages?limit=100"),
+                vec![MockResponse::json(200, "[]")],
+            ),
+            route(
+                "POST",
+                channel_target(CHANNEL_A, "/messages"),
+                vec![MockResponse::json(
+                    200,
+                    format!(r#"{{"id":"{MESSAGE_A}"}}"#),
+                )],
+            ),
+            route(
+                "PUT",
+                channel_target(CHANNEL_A, &format!("/pins/{MESSAGE_A}")),
+                vec![MockResponse::empty(204)],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_B, "/pins"),
+                vec![MockResponse::json(200, "[]")],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_B, "/messages?limit=100"),
+                vec![MockResponse::json(200, "[]")],
+            ),
+            route(
+                "POST",
+                channel_target(CHANNEL_B, "/messages"),
+                vec![MockResponse::json(
+                    200,
+                    format!(r#"{{"id":"{MESSAGE_B}"}}"#),
+                )],
+            ),
+            route(
+                "PUT",
+                channel_target(CHANNEL_B, &format!("/pins/{MESSAGE_B}")),
+                vec![MockResponse::empty(204)],
+            ),
+            route(
+                "PATCH",
+                channel_target(CHANNEL_B, &format!("/messages/{MESSAGE_B}")),
+                vec![MockResponse::json(200, status_message(MESSAGE_B))],
+            ),
+        ]);
+        let mut discord = discord(&server, &[channel(CHANNEL_A), channel(CHANNEL_B)]);
+        discord.publish(&payload()).await.unwrap();
+
+        let first = server.requests();
+        assert_eq!(discord.channels[0].message_id, None);
+        assert_eq!(discord.channels[1].message_id, Some(channel(MESSAGE_B)));
+        assert!(first.iter().any(|request| request.method == "POST"
+            && request.target == channel_target(CHANNEL_B, "/messages")));
+        assert!(first.iter().all(|request| !(request.method == "POST"
+            && request.target == channel_target(CHANNEL_A, "/messages"))));
+
+        discord.publish(&payload()).await.unwrap();
+        let requests = server.requests();
+        assert_eq!(discord.channels[0].message_id, Some(channel(MESSAGE_A)));
+        assert_eq!(discord.channels[1].message_id, Some(channel(MESSAGE_B)));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method == "POST"
+                    && request.target == channel_target(CHANNEL_A, "/messages"))
+                .count(),
+            1
         );
         assert_eq!(
-            read_state(&state_path),
-            State::Published(NonZeroU64::new(222_222_222_222_222_222).unwrap())
+            requests
+                .iter()
+                .filter(|request| request.method == "POST"
+                    && request.target == channel_target(CHANNEL_B, "/messages"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method == "PATCH"
+                    && request.target
+                        == channel_target(CHANNEL_B, &format!("/messages/{MESSAGE_B}")))
+                .count(),
+            1
         );
     }
 }

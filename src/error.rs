@@ -20,32 +20,23 @@ pub enum ConfigError {
     )]
     InvalidGameVersion,
 
-    #[error("state directory path is empty")]
+    #[error("token file path is empty")]
     #[diagnostic(
-        code(config::empty_state_directory),
+        code(config::empty_token_file),
         help(
-            "Set --state-directory or STATE_DIRECTORY to a writable directory path for the bot's message state."
+            "Set --token-file or TOKEN_FILE to a file path containing the Discord bot token, or omit it to use CREDENTIALS_DIRECTORY/token."
         )
     )]
-    EmptyStateDirectory,
+    EmptyTokenFile,
 
-    #[error("webhook URL file path is empty")]
+    #[error("cannot read Discord bot token file at {path}", path = path.display())]
     #[diagnostic(
-        code(config::empty_webhook_url_file),
+        code(config::token_file_read),
         help(
-            "Set --webhook-url-file or WEBHOOK_URL_FILE to a file path containing the Discord webhook URL, or omit it to use CREDENTIALS_DIRECTORY/webhook."
+            "Create the file referenced by --token-file or TOKEN_FILE containing only the Discord bot token and make it readable by the service."
         )
     )]
-    EmptyWebhookUrlFile,
-
-    #[error("cannot read Discord webhook URL file at {path}", path = path.display())]
-    #[diagnostic(
-        code(config::webhook_file_read),
-        help(
-            "Create the file referenced by --webhook-url-file or WEBHOOK_URL_FILE containing only the Discord webhook URL and make it readable by the service."
-        )
-    )]
-    WebhookFileRead {
+    TokenFileRead {
         path: PathBuf,
         #[source]
         source: io::Error,
@@ -55,7 +46,7 @@ pub enum ConfigError {
     #[diagnostic(
         code(config::missing_credentials_directory),
         help(
-            "Run the bot under systemd with LoadCredential=webhook:/absolute/path/to/webhook-url, or set CREDENTIALS_DIRECTORY to a directory containing a file named webhook."
+            "Run the bot under systemd with LoadCredential=token:/absolute/path/to/token, or set CREDENTIALS_DIRECTORY to a directory containing a file named token."
         )
     )]
     MissingCredentialsDirectory {
@@ -67,15 +58,16 @@ pub enum ConfigError {
     #[diagnostic(
         code(config::empty_credentials_directory),
         help(
-            "Run the bot under systemd with LoadCredential=webhook:/absolute/path/to/webhook-url, or set CREDENTIALS_DIRECTORY to a directory containing a file named webhook."
+            "Run the bot under systemd with LoadCredential=token:/absolute/path/to/token, or set CREDENTIALS_DIRECTORY to a directory containing a file named token."
         )
     )]
     EmptyCredentialsDirectory,
-    #[error("cannot read Discord webhook credential at {path}", path = path.display())]
+
+    #[error("cannot read Discord bot token credential at {path}", path = path.display())]
     #[diagnostic(
         code(config::credential_read),
         help(
-            "Create a file named webhook in CREDENTIALS_DIRECTORY containing only the Discord webhook URL and make it readable by the service."
+            "Create a file named token in CREDENTIALS_DIRECTORY containing only the Discord bot token and make it readable by the service."
         )
     )]
     CredentialRead {
@@ -84,14 +76,21 @@ pub enum ConfigError {
         source: io::Error,
     },
 
-    #[error("Discord webhook credential at {path} is empty", path = path.display())]
+    #[error("Discord bot token credential at {path} is empty", path = path.display())]
     #[diagnostic(
         code(config::empty_credential),
-        help(
-            "Write the Discord webhook URL as the only content of the webhook credential file, for example https://discord.com/api/webhooks/ID/TOKEN."
-        )
+        help("Write the Discord bot token as the only content of the token credential file.")
     )]
     EmptyCredential { path: PathBuf },
+
+    #[error("Discord channel ID is empty or not a positive numeric snowflake")]
+    #[diagnostic(
+        code(config::invalid_channel_id),
+        help(
+            "Set --channel-id (repeatable) or CHANNEL_IDS (comma-separated) to numeric Discord channel IDs where the lobby status message should live."
+        )
+    )]
+    InvalidChannelId,
 
     #[error("environment variable PHOTON_PROXY is not valid Unicode")]
     #[diagnostic(
@@ -246,16 +245,48 @@ impl fmt::Display for TimeoutStage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscordAction {
+    ResolveBot,
+    ReadPins,
+    ReadHistory,
+    CreateMessage,
+    EditMessage,
+    PinMessage,
+}
+
+impl fmt::Display for DiscordAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ResolveBot => "resolving the bot user",
+            Self::ReadPins => "reading pinned messages",
+            Self::ReadHistory => "reading channel history",
+            Self::CreateMessage => "creating the lobby message",
+            Self::EditMessage => "editing the lobby message",
+            Self::PinMessage => "pinning the lobby message",
+        })
+    }
+}
+
 #[derive(Debug, Error, Diagnostic)]
 pub enum DiscordError {
-    #[error("Discord webhook credential is not a valid webhook URL")]
+    #[error("Discord bot token contains invalid characters")]
     #[diagnostic(
-        code(discord::invalid_webhook),
+        code(discord::invalid_token),
         help(
-            "Set the webhook credential to the full Discord webhook URL, for example https://discord.com/api/webhooks/<webhook-id>/<webhook-token>."
+            "Write only the Discord bot token to the token credential file, with no extra whitespace or control characters, then restart the service."
         )
     )]
-    InvalidWebhook,
+    InvalidToken,
+
+    #[error("no Discord channel IDs are configured")]
+    #[diagnostic(
+        code(discord::no_channels),
+        help(
+            "Configure at least one --channel-id or CHANNEL_IDS entry, then restart the service."
+        )
+    )]
+    NoChannels,
 
     #[error("could not initialize the Discord HTTP client")]
     #[diagnostic(
@@ -266,102 +297,67 @@ pub enum DiscordError {
     )]
     ClientInit,
 
-    #[error("cannot read Discord message state at {path}", path = path.display())]
+    #[error("Discord rejected the bot token: HTTP {status}{suffix}", suffix = code_suffix(*code))]
     #[diagnostic(
-        code(discord::state_read),
+        code(discord::unauthorized),
         help(
-            "Check that the service can read the state directory and that the state file is accessible, then restart the service."
+            "Check that the bot token is valid, belongs to the intended Discord application, and is sent with the Bot prefix, then restart the service."
         )
     )]
-    StateRead {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-
-    #[error("cannot parse Discord message state at {path}", path = path.display())]
-    #[diagnostic(
-        code(discord::state_parse),
-        help(
-            "Fix the JSON in the state file or delete it so the bot can start with fresh Discord message state, then restart the service."
-        )
-    )]
-    StateParse {
-        path: PathBuf,
-        #[source]
-        source: serde_json::Error,
-    },
-
-    #[error("{context}")]
-    #[diagnostic(
-        code(discord::state_io),
-        help(
-            "Check that the service can write to the state directory and that disk space is available, then restart the service."
-        )
-    )]
-    StateIo {
-        context: String,
-        #[source]
-        source: io::Error,
-    },
-
-    #[error("cannot serialize Discord message state")]
-    #[diagnostic(
-        code(discord::state_serialize),
-        help("Restart the service; if this persists, report a bug in the bot package.")
-    )]
-    StateSerialize {
-        #[source]
-        source: serde_json::Error,
-    },
-
-    #[error("Discord message state path {path} has no parent directory", path = path.display())]
-    #[diagnostic(
-        code(discord::state_path_has_no_parent),
-        help(
-            "Set --state-directory or STATE_DIRECTORY to a directory path and restart the service."
-        )
-    )]
-    StatePathHasNoParent { path: PathBuf },
-
-    #[error(
-        "Discord webhook creation outcome is unknown; refusing to retry to avoid duplicate messages"
-    )]
-    #[diagnostic(
-        code(discord::pending_outcome_unknown),
-        help(
-            "Check the Discord channel for the webhook post. If it exists, set {path} to {{\"status\":\"published\",\"message_id\":<numeric message ID>}}; otherwise set it to {{\"status\":\"new\"}}. Then restart the service.",
-            path = path.display()
-        )
-    )]
-    PendingOutcomeUnknown { path: PathBuf },
-
-    #[error("Discord rejected webhook message creation: HTTP {status}{suffix}", suffix = code_suffix(*code))]
-    #[diagnostic(
-        code(discord::webhook_unauthorized),
-        help(
-            "Discord refused the webhook credential. Recreate the channel webhook, write its URL to the webhook credential file, and restart the service."
-        )
-    )]
-    WebhookUnauthorized {
+    Unauthorized {
         status: StatusCode,
         code: Option<u64>,
     },
 
-    #[error("Discord rejected webhook message creation: HTTP 404{suffix}", suffix = code_suffix(*code))]
+    #[error("Discord channel was not found{suffix}", suffix = code_suffix(*code))]
     #[diagnostic(
-        code(discord::webhook_not_found),
+        code(discord::channel_not_found),
         help(
-            "Discord could not find that webhook. Verify the webhook URL in the credential file belongs to an existing channel webhook, then restart the service."
+            "Check --channel-id or CHANNEL_IDS and that the bot has access to the channel, then restart the service."
         )
     )]
-    WebhookNotFound { code: Option<u64> },
+    ChannelNotFound { code: Option<u64> },
 
-    #[error("Discord rejected webhook message creation: HTTP {status}{suffix}", suffix = code_suffix(*code))]
+    #[error(
+        "Discord denied permission while {action}: HTTP {status}{suffix}",
+        suffix = code_suffix(*code)
+    )]
+    #[diagnostic(
+        code(discord::permission_denied),
+        help(
+            "Grant the bot View Channel, Send Messages, Read Message History, Embed Links, and Manage Messages (needed for pinning) in the target channel, then restart the service."
+        )
+    )]
+    PermissionDenied {
+        action: DiscordAction,
+        status: StatusCode,
+        code: Option<u64>,
+    },
+
+    #[error(
+        "Discord rejected request while {action}: HTTP {status}{suffix}",
+        suffix = code_suffix(*code)
+    )]
+    #[diagnostic(
+        code(discord::recovery_rejected),
+        help(
+            "Verify that the bot can view the target channel and read its message history, then restart the service."
+        )
+    )]
+    RecoveryRejected {
+        action: DiscordAction,
+        status: StatusCode,
+        code: Option<u64>,
+    },
+
+    #[error(
+        "Discord rejected message creation: HTTP {status}{suffix}",
+        suffix = code_suffix(*code)
+    )]
     #[diagnostic(
         code(discord::message_rejected),
         help(
-            "Discord rejected the webhook message creation request. Check that the webhook is still enabled for the target channel and that the bot can post there, then restart the service."
+            "Check that the bot can send messages and embed links in the target channel, then restart the service."
         )
     )]
     MessageRejected {
@@ -369,25 +365,64 @@ pub enum DiscordError {
         code: Option<u64>,
     },
 
-    #[error("Discord webhook edit failed: HTTP 404{suffix}; not recreating message", suffix = code_suffix(*code))]
+    #[error(
+        "Discord rejected pinning the lobby message: HTTP {status}{suffix}",
+        suffix = code_suffix(*code)
+    )]
+    #[diagnostic(
+        code(discord::pin_rejected),
+        help(
+            "Check that the bot has Manage Messages permission in the target channel and that the message still exists, then restart the service."
+        )
+    )]
+    PinRejected {
+        status: StatusCode,
+        code: Option<u64>,
+    },
+
+    #[error("Discord rejected message edit: HTTP 404{suffix}", suffix = code_suffix(*code))]
     #[diagnostic(
         code(discord::edit_not_found),
         help(
-            "Check that the webhook still points to the expected Discord channel, or update the saved state file to match the message the bot should edit, then restart the service. The bot did not create a duplicate message."
+            "Verify that the bot can edit the stored lobby message and that the channel is accessible, then restart the service."
         )
     )]
     EditNotFound { code: Option<u64> },
 
-    #[error("Discord webhook edit failed: HTTP {status}{suffix}", suffix = code_suffix(*code))]
+    #[error(
+        "Discord rejected message edit: HTTP {status}{suffix}",
+        suffix = code_suffix(*code)
+    )]
     #[diagnostic(
         code(discord::edit_rejected),
         help(
-            "Verify that the webhook still exists and can edit its message in the Discord channel, then restart the service."
+            "Verify that the bot can edit its message in the Discord channel, then restart the service."
         )
     )]
     EditRejected {
         status: StatusCode,
         code: Option<u64>,
+    },
+
+    #[error("Discord retries exhausted while {action}")]
+    #[diagnostic(
+        code(discord::retry_exhausted),
+        help(
+            "Check network access to discord.com and Discord service status, then restart the service."
+        )
+    )]
+    RetryExhausted { action: DiscordAction },
+
+    #[error("Discord returned an unexpected response while {action}: expected {expected}")]
+    #[diagnostic(
+        code(discord::unexpected_response),
+        help(
+            "Check network access to discord.com and whether a proxy is modifying API responses, then restart the service."
+        )
+    )]
+    UnexpectedResponse {
+        action: DiscordAction,
+        expected: &'static str,
     },
 
     #[error("could not read Discord response body")]
@@ -411,7 +446,7 @@ pub enum DiscordError {
     #[diagnostic(
         code(discord::missing_message_id),
         help(
-            "Check that the webhook can create messages in the target channel, then restart the service."
+            "Check that the bot can create messages in the target channel, then restart the service."
         )
     )]
     MissingMessageId,
@@ -420,10 +455,27 @@ pub enum DiscordError {
     #[diagnostic(
         code(discord::invalid_message_id),
         help(
-            "Check that the webhook can create messages in the target channel, then restart the service."
+            "Check that the bot can create messages in the target channel, then restart the service."
         )
     )]
     InvalidMessageId {
+        #[source]
+        source: ParseIntError,
+    },
+
+    #[error("Discord bot user response did not include a user ID")]
+    #[diagnostic(
+        code(discord::missing_bot_user_id),
+        help("Check network access to discord.com and the bot token, then restart the service.")
+    )]
+    MissingBotUserId,
+
+    #[error("Discord bot user response included an invalid user ID")]
+    #[diagnostic(
+        code(discord::invalid_bot_user_id),
+        help("Check network access to discord.com and the bot token, then restart the service.")
+    )]
+    InvalidBotUserId {
         #[source]
         source: ParseIntError,
     },
