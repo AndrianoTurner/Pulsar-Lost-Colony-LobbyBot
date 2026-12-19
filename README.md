@@ -1,7 +1,5 @@
 # PULSAR: Lost Colony Lobby Bot
 
-![Discord message from the bot](docs/embed-example.png)
-
 ## English
 
 The service monitors PULSAR: Lost Colony lobbies and publishes them to one or more Discord text channels as a status message in each channel that it edits in place. The bot can be invited to multiple Discord servers and channels; all configured channels share one bot token.
