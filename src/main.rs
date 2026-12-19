@@ -9,11 +9,12 @@ mod photon;
 use std::{
     env,
     env::VarError,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use clap::Parser;
+use clap::{ArgAction, Parser};
 use error::{ConfigError, ConfigResult};
 use lobby::Lobby;
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
@@ -30,20 +31,26 @@ const COALESCE: Duration = Duration::from_secs(30);
 #[command(
     name = "pulsar-lobby-bot",
     version,
-    about = "Posts PULSAR: Lost Colony lobby listings to a Discord webhook"
+    about = "Posts PULSAR: Lost Colony lobby listings to Discord channels"
 )]
 struct Config {
-    /// Path to a file containing only the Discord webhook URL
-    #[arg(long, env = "WEBHOOK_URL_FILE", value_name = "PATH")]
-    webhook_url_file: Option<PathBuf>,
+    /// Path to a file containing only the Discord bot token
+    #[arg(long, env = "TOKEN_FILE", value_name = "PATH")]
+    token_file: Option<PathBuf>,
 
     /// Photon app version expected by the relay
     #[arg(long, env = "GAME_VERSION", default_value = photon::DEFAULT_APP_VERSION)]
     game_version: String,
 
-    /// Directory for persistent Discord message state
-    #[arg(long, env = "STATE_DIRECTORY", value_name = "DIR")]
-    state_directory: PathBuf,
+    /// Discord channel ID to publish to; repeat for multiple channels (or use comma-separated `CHANNEL_IDS`)
+    #[arg(
+        long = "channel-id",
+        env = "CHANNEL_IDS",
+        value_name = "ID",
+        action = ArgAction::Append,
+        required = true
+    )]
+    channel_ids: Vec<String>,
 
     /// Optional HTTP CONNECT proxy URL (http://[user:pass@]host[:port]); overrides `PHOTON_PROXY`; unset connects directly
     #[arg(long, value_name = "URL")]
@@ -66,36 +73,53 @@ fn read_proxy_env(raw: Result<String, VarError>) -> ConfigResult<Option<String>>
     }
 }
 
-fn required(
-    name: &str,
-    missing: impl FnOnce(VarError) -> ConfigError,
-    empty: ConfigError,
-) -> ConfigResult<String> {
-    let value = env::var(name).map_err(missing)?;
-    if value.trim().is_empty() {
-        return Err(empty);
+fn resolve_token_path(
+    explicit: Option<PathBuf>,
+    credentials_dir: Result<String, VarError>,
+) -> ConfigResult<(PathBuf, bool)> {
+    if let Some(path) = explicit {
+        if blank_path(&path) {
+            return Err(ConfigError::EmptyTokenFile);
+        }
+        return Ok((path, true));
     }
-    Ok(value)
+
+    let directory = match credentials_dir {
+        Ok(value) if !value.trim().is_empty() => value,
+        Ok(_) => return Err(ConfigError::EmptyCredentialsDirectory),
+        Err(source) => return Err(ConfigError::MissingCredentialsDirectory { source }),
+    };
+
+    Ok((PathBuf::from(directory).join("token"), false))
 }
 
-async fn read_webhook_credential(explicit: Option<PathBuf>) -> ConfigResult<String> {
-    let (path, is_explicit) = if let Some(path) = explicit {
-        if blank_path(&path) {
-            return Err(ConfigError::EmptyWebhookUrlFile);
+fn parse_channel_id(raw: &str) -> ConfigResult<NonZeroU64> {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ConfigError::InvalidChannelId);
+    }
+    raw.parse().map_err(|_| ConfigError::InvalidChannelId)
+}
+
+fn parse_channel_ids(raw: &[String]) -> ConfigResult<Vec<NonZeroU64>> {
+    let mut ids = Vec::new();
+    for entry in raw.iter().flat_map(|value| value.split(',')) {
+        let id = parse_channel_id(entry.trim())?;
+        if !ids.contains(&id) {
+            ids.push(id);
         }
-        (path, true)
-    } else {
-        let directory = PathBuf::from(required(
-            "CREDENTIALS_DIRECTORY",
-            |source| ConfigError::MissingCredentialsDirectory { source },
-            ConfigError::EmptyCredentialsDirectory,
-        )?);
-        (directory.join("webhook"), false)
-    };
+    }
+    if ids.is_empty() {
+        return Err(ConfigError::InvalidChannelId);
+    }
+    Ok(ids)
+}
+
+async fn read_token_credential(explicit: Option<PathBuf>) -> ConfigResult<String> {
+    let (path, is_explicit) = resolve_token_path(explicit, env::var("CREDENTIALS_DIRECTORY"))?;
 
     let credential = fs::read_to_string(&path).await.map_err(|source| {
         if is_explicit {
-            ConfigError::WebhookFileRead {
+            ConfigError::TokenFileRead {
                 path: path.clone(),
                 source,
             }
@@ -107,12 +131,12 @@ async fn read_webhook_credential(explicit: Option<PathBuf>) -> ConfigResult<Stri
         }
     })?;
 
-    let url = credential.trim();
+    let token = credential.trim();
 
-    if url.is_empty() {
+    if token.is_empty() {
         return Err(ConfigError::EmptyCredential { path });
     }
-    Ok(url.to_owned())
+    Ok(token.to_owned())
 }
 
 #[tokio::main]
@@ -123,9 +147,9 @@ async fn main() -> Result<()> {
     .map_err(|_| miette!("could not install error report handler"))?;
 
     let Config {
-        webhook_url_file,
+        token_file,
         game_version: version,
-        state_directory,
+        channel_ids,
         proxy,
         listen_address,
     } = Config::parse();
@@ -134,9 +158,7 @@ async fn main() -> Result<()> {
         Err(ConfigError::InvalidGameVersion)?;
     }
 
-    if blank_path(&state_directory) {
-        Err(ConfigError::EmptyStateDirectory)?;
-    }
+    let channel_ids = parse_channel_ids(&channel_ids)?;
 
     let env_proxy = if proxy.is_none() {
         read_proxy_env(env::var("PHOTON_PROXY"))?
@@ -167,19 +189,9 @@ async fn main() -> Result<()> {
         None => None,
     };
 
-    fs::create_dir_all(&state_directory)
-        .await
-        .into_diagnostic()
-        .wrap_err_with(|| {
-            format!(
-                "cannot create state directory {}; check that the service can write to it",
-                state_directory.display()
-            )
-        })?;
-
     let mut discord = {
-        let url = read_webhook_credential(webhook_url_file).await?;
-        discord::Discord::new(&url, &state_directory).await?
+        let token = read_token_credential(token_file).await?;
+        discord::Discord::new(&token, &channel_ids)?
     };
 
     let (updates, mut regions) = watch::channel(Lobby::default());
@@ -199,7 +211,7 @@ async fn main() -> Result<()> {
 
             () = sleep_until(deadline) => {
                 let payload = regions.borrow_and_update().render(&version);
-                discord.publish(payload).await?;
+                discord.publish(&payload).await?;
                 deadline = Instant::now() + Duration::from_secs(60);
             }
 
@@ -215,20 +227,156 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{env::VarError, ffi::OsString, fmt::Write as _};
+    use std::{
+        env::VarError,
+        ffi::OsString,
+        fmt::Write as _,
+        fs as std_fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     use super::*;
 
     use clap::{CommandFactory, FromArgMatches};
 
-    #[test]
-    fn listen_address_is_none_when_absent() {
-        let matches = Config::command()
+    fn test_command() -> clap::Command {
+        Config::command()
+            .mut_arg("token_file", |arg| arg.env(None))
+            .mut_arg("channel_ids", |arg| arg.env(None))
             .mut_arg("listen_address", |arg| arg.env(None))
-            .try_get_matches_from(["pulsar-lobby-bot", "--state-directory", "state"])
+            .mut_arg("game_version", |arg| arg.env(None))
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "pulsar-lobby-bot-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn channel_ids_parse_trim_reject_and_deduplicate_preserving_order() {
+        let raw = vec![" 123 , 456 ".to_owned(), "123".to_owned(), "456".to_owned()];
+        assert_eq!(
+            parse_channel_ids(&raw).unwrap(),
+            vec![NonZeroU64::new(123).unwrap(), NonZeroU64::new(456).unwrap()]
+        );
+        assert_eq!(
+            parse_channel_ids(&["456,123,456".to_owned()]).unwrap(),
+            vec![NonZeroU64::new(456).unwrap(), NonZeroU64::new(123).unwrap()]
+        );
+
+        for invalid in [
+            vec![""],
+            vec![" "],
+            vec!["123,,456"],
+            vec!["123,"],
+            vec![",123"],
+            vec!["0"],
+            vec!["0123"],
+            vec!["abc"],
+            vec!["123/../x"],
+            vec!["https://discord.com/channels/1/2"],
+            vec!["18446744073709551616"],
+        ] {
+            let raw: Vec<String> = invalid.iter().map(|value| (*value).to_owned()).collect();
+            assert!(
+                matches!(parse_channel_ids(&raw), Err(ConfigError::InvalidChannelId)),
+                "accepted {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_channel_ids_are_repeatable_and_old_flags_removed() {
+        let matches = test_command()
+            .try_get_matches_from([
+                "pulsar-lobby-bot",
+                "--channel-id",
+                "123",
+                "--channel-id",
+                "456",
+                "--token-file",
+                "token",
+            ])
             .unwrap();
         let config = Config::from_arg_matches(&matches).unwrap();
-        assert_eq!(config.listen_address, None);
+        assert_eq!(config.channel_ids, vec!["123".to_owned(), "456".to_owned()]);
+        assert_eq!(config.token_file, Some(PathBuf::from("token")));
+
+        let error = test_command()
+            .try_get_matches_from(["pulsar-lobby-bot"])
+            .unwrap_err();
+        assert!(error.to_string().contains("--channel-id"));
+
+        for flag in ["--state-directory", "--webhook-url-file"] {
+            assert!(
+                test_command()
+                    .try_get_matches_from([
+                        "pulsar-lobby-bot",
+                        "--channel-id",
+                        "123",
+                        flag,
+                        "value",
+                    ])
+                    .is_err(),
+                "accepted obsolete flag {flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_path_uses_explicit_file_or_credentials_directory_token() {
+        let explicit = PathBuf::from("/tmp/token");
+        assert_eq!(
+            resolve_token_path(Some(explicit.clone()), Err(VarError::NotPresent)).unwrap(),
+            (explicit, true)
+        );
+        assert!(matches!(
+            resolve_token_path(Some(PathBuf::from(" ")), Ok("/creds".to_owned())),
+            Err(ConfigError::EmptyTokenFile)
+        ));
+        assert_eq!(
+            resolve_token_path(None, Ok("/creds".to_owned())).unwrap(),
+            (PathBuf::from("/creds/token"), false)
+        );
+        assert!(matches!(
+            resolve_token_path(None, Err(VarError::NotPresent)),
+            Err(ConfigError::MissingCredentialsDirectory { .. })
+        ));
+        assert!(matches!(
+            resolve_token_path(None, Ok("  ".to_owned())),
+            Err(ConfigError::EmptyCredentialsDirectory)
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_token_credential_trims_and_rejects_empty_or_unreadable() {
+        let path = temp_path("token-read");
+        std_fs::write(&path, "  bot-secret-token \n").unwrap();
+        assert_eq!(
+            read_token_credential(Some(path.clone())).await.unwrap(),
+            "bot-secret-token"
+        );
+
+        std_fs::write(&path, " \n\t").unwrap();
+        assert!(matches!(
+            read_token_credential(Some(path.clone())).await,
+            Err(ConfigError::EmptyCredential { .. })
+        ));
+
+        std_fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            read_token_credential(Some(path)).await,
+            Err(ConfigError::TokenFileRead { .. })
+        ));
+        assert!(matches!(
+            read_token_credential(Some(PathBuf::from(" "))).await,
+            Err(ConfigError::EmptyTokenFile)
+        ));
     }
 
     #[test]

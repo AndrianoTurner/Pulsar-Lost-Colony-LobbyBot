@@ -3,6 +3,8 @@ use std::fmt;
 use chrono::Utc;
 use serde_json::{Value, json};
 
+pub(crate) const FOOTER_PREFIX: &str = "PULSAR ";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Region {
     Australia,
@@ -21,7 +23,7 @@ impl Region {
         }
     }
 
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Australia => "🇦🇺 Australia",
             Self::Europe => "🇪🇺 Europe",
@@ -88,7 +90,7 @@ impl Lobby {
 
     pub fn render(&self, version: &str) -> Value {
         let footer = format!(
-            "PULSAR {version} · Updated {} UTC",
+            "{FOOTER_PREFIX}{version} · Updated {} UTC",
             Utc::now().format("%Y-%m-%d %H:%M")
         );
 
