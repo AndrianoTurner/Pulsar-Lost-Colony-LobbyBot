@@ -3,6 +3,8 @@ use std::fmt;
 use chrono::Utc;
 use serde_json::{Value, json};
 
+const KEY_LEGEND: &str = "**__KEY__**\n🇸 - Steam Secured\n🔒 - Password Required";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Region {
     Australia,
@@ -102,7 +104,11 @@ impl Lobby {
             json!({"title": title, "color": 0x0034_98db, "description": description, "footer": {"text": footer}})
         });
 
-        json!({"embeds": embeds, "allowed_mentions": {"parse": []}})
+        json!({
+            "content": KEY_LEGEND,
+            "embeds": embeds,
+            "allowed_mentions": {"parse": []}
+        })
     }
 }
 
@@ -125,15 +131,15 @@ impl Room {
     }
 
     fn line(&self) -> String {
+        let steam = if self.steam { "🇸 " } else { "" };
         let lock = if self.private == Some(true) {
             "🔒 "
         } else {
             ""
         };
-        let steam = if self.steam { "S" } else { "·" };
 
         let mut line = format!(
-            "**{}/{}** — **{}** — {lock}{steam} ",
+            "{steam}{lock}**{}/{} — {}** — ",
             count(self.occupied()),
             count(self.max),
             ship_label(self.ship.as_deref())
@@ -169,7 +175,7 @@ fn listing(rooms: &[Room], budget: usize) -> String {
 
     let summary = |shown| {
         format!(
-            "Shown {shown}/{total} games · Humans {} · Bots {}",
+            "ℹ️ Showing {shown} of {total} games · {} players and {} bots online.",
             count(humans),
             count(bots)
         )
@@ -177,6 +183,7 @@ fn listing(rooms: &[Room], budget: usize) -> String {
 
     let mut used = units(&summary(total)) + 1;
     let mut lines = Vec::new();
+    let mut shown = 0;
 
     for room in rooms {
         let line = room.line();
@@ -185,14 +192,14 @@ fn listing(rooms: &[Room], budget: usize) -> String {
             break;
         }
         lines.push(line);
+        shown += 1;
     }
 
-    let header = summary(lines.len());
     if rooms.is_empty() {
         lines.push("No games listed.".to_owned());
     }
 
-    format!("{header}\n\n{}", lines.join("\n"))
+    format!("{}\n\n{}", lines.join("\n"), summary(shown))
 }
 
 fn ship_label(ship: Option<&str>) -> &'static str {
@@ -231,6 +238,48 @@ mod tests {
             ship: Some("E_INTREPID".to_owned()),
             private: Some(false),
             steam: true,
+        }
+    }
+
+    fn saturated_lobby() -> Lobby {
+        let mut lobby = Lobby::default();
+        for region in Region::ALL {
+            let rooms = (0..200)
+                .map(|i| Room {
+                    name: format!("Game {i} {}", "x".repeat(240)),
+                    ..room("unused")
+                })
+                .collect();
+            assert!(lobby.update(Snapshot {
+                region,
+                rooms: Some(rooms),
+            }));
+        }
+        lobby
+    }
+
+    #[test]
+    fn render_includes_key_blue_embeds_and_disabled_mentions() {
+        let payload = Lobby::default().render("v1.2.10_1.104");
+        assert_eq!(
+            payload["content"],
+            "**__KEY__**\n🇸 - Steam Secured\n🔒 - Password Required"
+        );
+        assert_eq!(payload["content"], KEY_LEGEND);
+        assert!(units(payload["content"].as_str().unwrap()) <= 2000);
+        assert_eq!(payload["allowed_mentions"], json!({"parse": []}));
+
+        let embeds = payload["embeds"].as_array().unwrap();
+        assert_eq!(embeds.len(), 3);
+        let expected_titles = ["🇦🇺 Australia", "🇪🇺 Europe", "🇺🇸 United States"];
+        for (embed, title) in embeds.iter().zip(expected_titles) {
+            assert_eq!(embed["title"], title);
+            assert_eq!(embed["color"].as_u64(), Some(0x0034_98db));
+            let footer = embed["footer"]["text"].as_str().unwrap();
+            assert!(footer.starts_with("PULSAR v1.2.10_1.104 · Updated "));
+            assert!(footer.ends_with(" UTC"));
+            assert!(units(footer) <= 2048);
+            assert_eq!(embed["description"], "Region data unavailable.");
         }
     }
 
@@ -280,5 +329,228 @@ mod tests {
                 .unwrap()
                 .contains("Beta")
         );
+    }
+
+    #[test]
+    fn room_icons_apply_steam_then_lock_without_placeholder() {
+        let both = Room {
+            name: "Soulless".to_owned(),
+            max: Some(5),
+            ship: Some("E_STARGAZER".to_owned()),
+            private: Some(true),
+            steam: true,
+            ..room("unused")
+        };
+        assert_eq!(both.line(), "🇸 🔒 **2/5 — Stargazer** — Soulless");
+
+        let steam_only = Room {
+            private: Some(false),
+            steam: true,
+            ..room("Steam")
+        };
+        assert_eq!(steam_only.line(), "🇸 **2/4 — Intrepid** — Steam");
+
+        let lock_only = Room {
+            private: Some(true),
+            steam: false,
+            ..room("Lock")
+        };
+        assert_eq!(lock_only.line(), "🔒 **2/4 — Intrepid** — Lock");
+
+        let no_flags = Room {
+            private: Some(false),
+            steam: false,
+            ..room("Plain")
+        };
+        assert_eq!(no_flags.line(), "**2/4 — Intrepid** — Plain");
+
+        let unknown_lock = Room {
+            private: None,
+            steam: false,
+            ..room("Unknown")
+        };
+        assert_eq!(unknown_lock.line(), "**2/4 — Intrepid** — Unknown");
+
+        let unknown_vis = Room {
+            private: None,
+            steam: true,
+            ..room("SteamUnknown")
+        };
+        assert_eq!(unknown_vis.line(), "🇸 **2/4 — Intrepid** — SteamUnknown");
+
+        for entry in [
+            both,
+            steam_only,
+            lock_only,
+            no_flags,
+            unknown_lock,
+            unknown_vis,
+        ] {
+            assert!(!entry.line().contains('·'));
+        }
+    }
+
+    #[test]
+    fn room_name_escaping_multilingual_and_control_chars() {
+        let escaped = room(r"A\*_~`|><[]() B");
+        assert_eq!(
+            escaped.line(),
+            r"🇸 **2/4 — Intrepid** — A\\\*\_\~\`\|\>\<\[\]\(\) B"
+        );
+
+        let multilingual = room("Игра 日本語 🚀");
+        assert_eq!(multilingual.line(), "🇸 **2/4 — Intrepid** — Игра 日本語 🚀");
+
+        let control = room("Line\nBreak\u{0007}Tab\tEnd");
+        assert_eq!(control.line(), "🇸 **2/4 — Intrepid** — Line Break Tab End");
+    }
+
+    #[test]
+    fn room_name_truncation_counts_escapes() {
+        let long = Room {
+            name: "a".repeat(300),
+            ..room("unused")
+        };
+        let line = long.line();
+        assert!(line.ends_with(&format!("{}…", "a".repeat(256))));
+        assert_eq!(line.matches('a').count(), 256);
+
+        let escaped = Room {
+            name: "*".repeat(200),
+            ..room("unused")
+        };
+        let line = escaped.line();
+        assert!(line.ends_with(&format!("{}…", "\\*".repeat(128))));
+        assert_eq!(line.matches("\\*").count(), 128);
+    }
+
+    #[test]
+    fn unknown_and_inconsistent_counts_stay_unknown() {
+        let missing = Room {
+            humans: None,
+            max: None,
+            occupancy: None,
+            ship: None,
+            ..room("Missing")
+        };
+        assert_eq!(missing.humans(), None);
+        assert_eq!(missing.occupied(), None);
+        assert_eq!(missing.line(), "🇸 **?/? — N/A** — Missing");
+
+        let bad_humans = Room {
+            humans: Some(5),
+            occupancy: Some(2),
+            max: Some(4),
+            ..room("BadHumans")
+        };
+        assert_eq!(bad_humans.humans(), None);
+        assert_eq!(bad_humans.occupied(), None);
+        assert_eq!(bad_humans.line(), "🇸 **?/4 — Intrepid** — BadHumans");
+
+        let bad_occupancy = Room {
+            humans: Some(3),
+            occupancy: Some(2),
+            max: Some(4),
+            ..room("BadOccupancy")
+        };
+        assert_eq!(bad_occupancy.humans(), Some(3));
+        assert_eq!(bad_occupancy.occupied(), None);
+        assert_eq!(bad_occupancy.line(), "🇸 **?/4 — Intrepid** — BadOccupancy");
+
+        let mut lobby = Lobby::default();
+        assert!(lobby.update(Snapshot {
+            region: Region::Europe,
+            rooms: Some(vec![missing, bad_humans]),
+        }));
+        let payload = lobby.render("v1.2.10_1.104");
+        let description = payload["embeds"][1]["description"].as_str().unwrap();
+        assert!(description.ends_with("ℹ️ Showing 2 of 2 games · ? players and ? bots online."));
+
+        assert!(lobby.update(Snapshot {
+            region: Region::Europe,
+            rooms: Some(vec![bad_occupancy]),
+        }));
+        let payload = lobby.render("v1.2.10_1.104");
+        let description = payload["embeds"][1]["description"].as_str().unwrap();
+        assert!(description.ends_with("ℹ️ Showing 1 of 1 games · 3 players and ? bots online."));
+    }
+
+    #[test]
+    fn summary_is_at_bottom_and_counts_all_rooms_before_truncation() {
+        let mut lobby = Lobby::default();
+        let rooms = vec![room("Alpha"), room("Beta")];
+        assert!(lobby.update(Snapshot {
+            region: Region::Australia,
+            rooms: Some(rooms),
+        }));
+        let payload = lobby.render("v1.2.10_1.104");
+        let description = payload["embeds"][0]["description"].as_str().unwrap();
+        assert_eq!(
+            description,
+            "🇸 **2/4 — Intrepid** — Alpha\n🇸 **2/4 — Intrepid** — Beta\n\nℹ️ Showing 2 of 2 games · 2 players and 2 bots online."
+        );
+        assert_eq!(description.matches("ℹ️").count(), 1);
+
+        let many: Vec<Room> = (0..100)
+            .map(|i| Room {
+                name: format!("Game {i} {}", "x".repeat(200)),
+                ..room("unused")
+            })
+            .collect();
+        assert!(lobby.update(Snapshot {
+            region: Region::Australia,
+            rooms: Some(many),
+        }));
+        let payload = lobby.render("v1.2.10_1.104");
+        let description = payload["embeds"][0]["description"].as_str().unwrap();
+        let shown = description
+            .lines()
+            .filter(|line| line.starts_with("🇸 "))
+            .count();
+        assert!(shown > 0 && shown < 100);
+        assert!(description.ends_with(&format!(
+            "ℹ️ Showing {shown} of 100 games · 100 players and 100 bots online."
+        )));
+    }
+
+    #[test]
+    fn empty_region_is_distinct_from_unavailable() {
+        let mut lobby = Lobby::default();
+        assert!(lobby.update(Snapshot {
+            region: Region::Australia,
+            rooms: Some(Vec::new()),
+        }));
+        let payload = lobby.render("v1.2.10_1.104");
+        let embeds = payload["embeds"].as_array().unwrap();
+        assert_eq!(
+            embeds[0]["description"],
+            "No games listed.\n\nℹ️ Showing 0 of 0 games · 0 players and 0 bots online."
+        );
+        assert_eq!(embeds[1]["description"], "Region data unavailable.");
+        assert_eq!(embeds[2]["description"], "Region data unavailable.");
+        assert_ne!(embeds[0]["description"], embeds[1]["description"]);
+    }
+
+    #[test]
+    fn rendered_payload_fits_discord_limits() {
+        let payload = saturated_lobby().render("v1.2.10_1.104");
+        assert!(units(payload["content"].as_str().unwrap()) <= 2000);
+        assert_eq!(payload["allowed_mentions"], json!({"parse": []}));
+
+        let embeds = payload["embeds"].as_array().unwrap();
+        assert_eq!(embeds.len(), 3);
+        let mut total = 0;
+        for embed in embeds {
+            let title = embed["title"].as_str().unwrap();
+            let description = embed["description"].as_str().unwrap();
+            let footer = embed["footer"]["text"].as_str().unwrap();
+            assert!(units(title) <= 256);
+            assert!(units(description) <= 4096);
+            assert!(units(footer) <= 2048);
+            assert!(description.contains("ℹ️ Showing "));
+            assert!(description.contains("of 200 games · 200 players and 200 bots online."));
+            total += units(title) + units(description) + units(footer);
+        }
+        assert!(total <= 6000);
     }
 }
