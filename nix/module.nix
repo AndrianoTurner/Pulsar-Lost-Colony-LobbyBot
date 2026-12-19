@@ -10,9 +10,10 @@ in {
         (path: !lib.hasPrefix "${builtins.storeDir}/" (toString (/. + path)));
       description = "Absolute path to the Discord bot token file outside the Nix store.";
     };
-    channelId = lib.mkOption {
-      type = lib.types.nonEmptyStr;
-      description = "Numeric Discord channel ID where the status message is published.";
+    channelIds = lib.mkOption {
+      type = lib.types.nonEmptyListOf (lib.types.addCheck lib.types.str
+        (id: builtins.match "[0-9]+" id != null));
+      description = "Non-empty list of numeric Discord channel IDs where the status message is published.";
     };
     gameVersion = lib.mkOption {
       type = lib.types.nonEmptyStr;
@@ -39,7 +40,7 @@ in {
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
       environment = {
-        CHANNEL_ID = cfg.channelId;
+        CHANNEL_IDS = lib.concatStringsSep "," cfg.channelIds;
         GAME_VERSION = cfg.gameVersion;
       } // lib.optionalAttrs (cfg.listenAddress != null) {
         LISTEN_ADDRESS = cfg.listenAddress;
