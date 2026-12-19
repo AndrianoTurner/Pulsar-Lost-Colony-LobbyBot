@@ -4,7 +4,6 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 pub(crate) const FOOTER_PREFIX: &str = "PULSAR ";
-const KEY_LEGEND: &str = "**__KEY__**\n🇸 - Steam Secured\n🔒 - Password Required";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Region {
@@ -106,7 +105,6 @@ impl Lobby {
         });
 
         json!({
-            "content": KEY_LEGEND,
             "embeds": embeds,
             "allowed_mentions": {"parse": []}
         })
@@ -132,7 +130,7 @@ impl Room {
     }
 
     fn line(&self) -> String {
-        let steam = if self.steam { "🇸 " } else { "" };
+        let steam = if self.steam { "🇸 " } else { "🔘 " };
         let lock = if self.private == Some(true) {
             "🔒 "
         } else {
@@ -260,14 +258,10 @@ mod tests {
     }
 
     #[test]
-    fn render_includes_key_blue_embeds_and_disabled_mentions() {
+    fn render_has_blue_embeds_and_disabled_mentions() {
         let payload = Lobby::default().render("v1.2.10_1.104");
-        assert_eq!(
-            payload["content"],
-            "**__KEY__**\n🇸 - Steam Secured\n🔒 - Password Required"
-        );
-        assert_eq!(payload["content"], KEY_LEGEND);
-        assert!(units(payload["content"].as_str().unwrap()) <= 2000);
+        assert_eq!(payload.as_object().unwrap().len(), 2);
+        assert!(payload.get("content").is_none());
         assert_eq!(payload["allowed_mentions"], json!({"parse": []}));
 
         let embeds = payload["embeds"].as_array().unwrap();
@@ -333,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn room_icons_apply_steam_then_lock_without_placeholder() {
+    fn room_icons_apply_steam_or_radio_button_then_lock() {
         let both = Room {
             name: "Soulless".to_owned(),
             max: Some(5),
@@ -356,21 +350,21 @@ mod tests {
             steam: false,
             ..room("Lock")
         };
-        assert_eq!(lock_only.line(), "🔒 **2/4 — Intrepid** — Lock");
+        assert_eq!(lock_only.line(), "🔘 🔒 **2/4 — Intrepid** — Lock");
 
         let no_flags = Room {
             private: Some(false),
             steam: false,
             ..room("Plain")
         };
-        assert_eq!(no_flags.line(), "**2/4 — Intrepid** — Plain");
+        assert_eq!(no_flags.line(), "🔘 **2/4 — Intrepid** — Plain");
 
         let unknown_lock = Room {
             private: None,
             steam: false,
             ..room("Unknown")
         };
-        assert_eq!(unknown_lock.line(), "**2/4 — Intrepid** — Unknown");
+        assert_eq!(unknown_lock.line(), "🔘 **2/4 — Intrepid** — Unknown");
 
         let unknown_vis = Room {
             private: None,
@@ -378,6 +372,18 @@ mod tests {
             ..room("SteamUnknown")
         };
         assert_eq!(unknown_vis.line(), "🇸 **2/4 — Intrepid** — SteamUnknown");
+
+        let mut lobby = Lobby::default();
+        assert!(lobby.update(Snapshot {
+            region: Region::Australia,
+            rooms: Some(vec![lock_only.clone(), no_flags.clone()]),
+        }));
+        let description = lobby.render("v1.2.10_1.104")["embeds"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(description.contains("🔘 🔒 **2/4 — Intrepid** — Lock"));
+        assert!(description.contains("🔘 **2/4 — Intrepid** — Plain"));
 
         for entry in [
             both,
@@ -535,7 +541,8 @@ mod tests {
     #[test]
     fn rendered_payload_fits_discord_limits() {
         let payload = saturated_lobby().render("v1.2.10_1.104");
-        assert!(units(payload["content"].as_str().unwrap()) <= 2000);
+        assert_eq!(payload.as_object().unwrap().len(), 2);
+        assert!(payload.get("content").is_none());
         assert_eq!(payload["allowed_mentions"], json!({"parse": []}));
 
         let embeds = payload["embeds"].as_array().unwrap();
