@@ -70,7 +70,7 @@ jobs:
           fi
 
           if LDD_OUTPUT="$(ldd "$BIN" 2>&1)"; then
-            if ! grep -qE 'not (a )?dynamic' <<< "$LDD_OUTPUT"; then
+            if ! grep -qE 'statically linked|not (a )?dynamic' <<< "$LDD_OUTPUT"; then
               echo "::error::ldd reports dynamic dependencies:" >&2
               printf '%s\n' "$LDD_OUTPUT" >&2
               exit 1
