@@ -109,6 +109,47 @@ impl Lobby {
             "allowed_mentions": {"parse": []}
         })
     }
+
+    pub fn presence_activity(&self) -> String {
+        let mut games: u64 = 0;
+        let mut players: Option<u64> = Some(0);
+        let mut unavailable = 0usize;
+
+        for region in Region::ALL {
+            match self.slot(region) {
+                None => unavailable += 1,
+                Some(rooms) => {
+                    for room in rooms {
+                        games = games.saturating_add(1);
+                        match (players, room.humans()) {
+                            (Some(total), Some(humans)) => {
+                                players = total.checked_add(u64::from(humans));
+                            }
+                            _ => players = None,
+                        }
+                    }
+                }
+            }
+        }
+
+        if unavailable == Region::ALL.len() {
+            return "PULSAR: Lost Colony · lobby data unavailable".to_owned();
+        }
+
+        let game_label = if games == 1 { "game" } else { "games" };
+        let players_text = match players {
+            Some(1) => "1 player".to_owned(),
+            Some(count) => format!("{count} players"),
+            None => "? players".to_owned(),
+        };
+        let unavailable_text = match unavailable {
+            0 => String::new(),
+            1 => " · 1 region unavailable".to_owned(),
+            count => format!(" · {count} regions unavailable"),
+        };
+
+        format!("{games} {game_label} · {players_text}{unavailable_text}")
+    }
 }
 
 fn units(text: &str) -> usize {
@@ -560,5 +601,205 @@ mod tests {
             total += units(title) + units(description) + units(footer);
         }
         assert!(total <= 6000);
+    }
+
+    fn set_regions(lobby: &mut Lobby, regions: [Option<Vec<Room>>; 3]) {
+        for (region, rooms) in Region::ALL.into_iter().zip(regions) {
+            lobby.update(Snapshot { region, rooms });
+        }
+    }
+
+    #[test]
+    fn presence_activity_reports_unavailable_when_all_regions_missing() {
+        let activity = Lobby::default().presence_activity();
+        assert_eq!(activity, "PULSAR: Lost Colony · lobby data unavailable");
+        assert!(activity.chars().count() < 128);
+    }
+
+    #[test]
+    fn presence_activity_counts_games_and_players_without_bots() {
+        let mut lobby = Lobby::default();
+        set_regions(
+            &mut lobby,
+            [
+                Some(vec![room("Alpha")]),
+                Some(vec![
+                    Room {
+                        humans: Some(3),
+                        occupancy: Some(4),
+                        max: Some(4),
+                        ..room("Beta")
+                    },
+                    Room {
+                        humans: Some(4),
+                        occupancy: Some(4),
+                        max: Some(4),
+                        ..room("Gamma")
+                    },
+                ]),
+                Some(vec![]),
+            ],
+        );
+        assert_eq!(lobby.presence_activity(), "3 games · 8 players");
+
+        let mut bots = Lobby::default();
+        set_regions(
+            &mut bots,
+            [
+                Some(vec![Room {
+                    humans: Some(1),
+                    occupancy: Some(4),
+                    max: Some(4),
+                    ..room("Humans")
+                }]),
+                Some(vec![Room {
+                    humans: Some(0),
+                    occupancy: Some(3),
+                    max: Some(4),
+                    ..room("Bots")
+                }]),
+                Some(vec![]),
+            ],
+        );
+        assert_eq!(bots.presence_activity(), "2 games · 1 player");
+    }
+
+    #[test]
+    fn presence_activity_uses_singular_and_plural_labels() {
+        let mut lobby = Lobby::default();
+        set_regions(
+            &mut lobby,
+            [
+                Some(vec![Room {
+                    humans: Some(1),
+                    occupancy: Some(4),
+                    max: Some(4),
+                    ..room("Solo")
+                }]),
+                Some(vec![]),
+                Some(vec![]),
+            ],
+        );
+        assert_eq!(lobby.presence_activity(), "1 game · 1 player");
+
+        let mut empty = Lobby::default();
+        set_regions(&mut empty, [Some(vec![]), Some(vec![]), Some(vec![])]);
+        assert_eq!(empty.presence_activity(), "0 games · 0 players");
+    }
+
+    #[test]
+    fn presence_activity_marks_unknown_or_inconsistent_players_unknown() {
+        let mut missing = Lobby::default();
+        set_regions(
+            &mut missing,
+            [
+                Some(vec![
+                    room("Known"),
+                    Room {
+                        humans: None,
+                        max: Some(4),
+                        occupancy: Some(2),
+                        ..room("Missing")
+                    },
+                ]),
+                Some(vec![]),
+                Some(vec![]),
+            ],
+        );
+        assert_eq!(missing.presence_activity(), "2 games · ? players");
+
+        let mut inconsistent = Lobby::default();
+        set_regions(
+            &mut inconsistent,
+            [
+                Some(vec![Room {
+                    humans: Some(5),
+                    max: Some(4),
+                    occupancy: Some(2),
+                    ..room("Inconsistent")
+                }]),
+                Some(vec![]),
+                Some(vec![]),
+            ],
+        );
+        assert_eq!(inconsistent.presence_activity(), "1 game · ? players");
+    }
+
+    #[test]
+    fn presence_activity_reports_unavailable_regions() {
+        let mut one = Lobby::default();
+        set_regions(
+            &mut one,
+            [
+                Some(vec![
+                    room("Alpha"),
+                    Room {
+                        humans: Some(3),
+                        max: Some(4),
+                        occupancy: Some(3),
+                        ..room("Beta")
+                    },
+                ]),
+                None,
+                Some(vec![]),
+            ],
+        );
+        assert_eq!(
+            one.presence_activity(),
+            "2 games · 4 players · 1 region unavailable"
+        );
+
+        let mut two = Lobby::default();
+        set_regions(
+            &mut two,
+            [
+                Some(vec![Room {
+                    humans: Some(1),
+                    max: Some(4),
+                    occupancy: Some(1),
+                    ..room("Alpha")
+                }]),
+                None,
+                None,
+            ],
+        );
+        assert_eq!(
+            two.presence_activity(),
+            "1 game · 1 player · 2 regions unavailable"
+        );
+
+        let mut unknown = Lobby::default();
+        set_regions(
+            &mut unknown,
+            [
+                Some(vec![Room {
+                    humans: None,
+                    max: Some(4),
+                    occupancy: Some(2),
+                    ..room("Unknown")
+                }]),
+                None,
+                Some(vec![]),
+            ],
+        );
+        assert_eq!(
+            unknown.presence_activity(),
+            "1 game · ? players · 1 region unavailable"
+        );
+    }
+
+    #[test]
+    fn presence_activity_omits_room_names_and_sensitive_data() {
+        let mut lobby = Lobby::default();
+        let secret = Room {
+            name: "SecretRoom steam:76561198000000000".to_owned(),
+            ..room("unused")
+        };
+        set_regions(&mut lobby, [Some(vec![secret]), Some(vec![]), Some(vec![])]);
+        let activity = lobby.presence_activity();
+        assert_eq!(activity, "1 game · 1 player");
+        assert!(!activity.contains("SecretRoom"));
+        assert!(!activity.contains("76561198000000000"));
+        assert!(activity.chars().count() < 128);
     }
 }

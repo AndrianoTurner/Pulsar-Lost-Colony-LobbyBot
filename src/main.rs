@@ -5,6 +5,7 @@ mod discord;
 mod error;
 mod lobby;
 mod photon;
+mod presence;
 
 use std::{
     env,
@@ -23,6 +24,7 @@ use tokio::{
     sync::watch,
     time::{Instant, sleep_until},
 };
+use tracing::warn;
 use tracing_subscriber::{EnvFilter, fmt};
 
 const COALESCE: Duration = Duration::from_secs(30);
@@ -189,10 +191,12 @@ async fn main() -> Result<()> {
         None => None,
     };
 
-    let mut discord = {
-        let token = read_token_credential(token_file).await?;
-        discord::Discord::new(&token, &channel_ids)?
-    };
+    let token = read_token_credential(token_file).await?;
+    let mut discord = discord::Discord::new(&token, &channel_ids)?;
+    let desired_activity = presence::DesiredActivity::new();
+    if let Err(error) = presence::spawn(token, desired_activity.clone()) {
+        warn!(error = %error, "Discord Gateway presence failed to start");
+    }
 
     let (updates, mut regions) = watch::channel(Lobby::default());
     let api_lobby = listener.as_ref().map(|_| updates.subscribe());
@@ -210,8 +214,14 @@ async fn main() -> Result<()> {
             biased;
 
             () = sleep_until(deadline) => {
-                let payload = regions.borrow_and_update().render(&version);
-                discord.publish(&payload).await?;
+                let (payload, activity) = {
+                    let lobby = regions.borrow_and_update();
+                    (lobby.render(&version), lobby.presence_activity())
+                };
+                let published = discord.publish(&payload).await?;
+                if published {
+                    desired_activity.set(activity);
+                }
                 deadline = Instant::now() + Duration::from_secs(60);
             }
 

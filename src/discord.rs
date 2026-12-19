@@ -132,7 +132,7 @@ impl Discord {
         })
     }
 
-    pub async fn publish(&mut self, payload: &Value) -> DiscordResult<()> {
+    pub async fn publish(&mut self, payload: &Value) -> DiscordResult<bool> {
         let bot_id = self.resolve_bot_user_id().await?;
         let mut tasks = JoinSet::new();
 
@@ -146,20 +146,24 @@ impl Discord {
             });
         }
 
+        let mut published = false;
         let mut unauthorized = None;
         while let Some(joined) = tasks.join_next().await {
             match joined {
                 Ok((index, channel, result)) => {
-                    if let Err(error) = result {
-                        warn!(
-                            channel_id = channel.channel_id.get(),
-                            %error,
-                            "Discord channel update failed; will retry on a later cycle"
-                        );
-                        if matches!(&error, DiscordError::Unauthorized { .. })
-                            && unauthorized.is_none()
-                        {
-                            unauthorized = Some(error);
+                    match result {
+                        Ok(()) => published = true,
+                        Err(error) => {
+                            warn!(
+                                channel_id = channel.channel_id.get(),
+                                %error,
+                                "Discord channel update failed; will retry on a later cycle"
+                            );
+                            if matches!(&error, DiscordError::Unauthorized { .. })
+                                && unauthorized.is_none()
+                            {
+                                unauthorized = Some(error);
+                            }
                         }
                     }
                     self.channels[index] = channel;
@@ -173,7 +177,7 @@ impl Discord {
         if let Some(error) = unauthorized {
             return Err(error);
         }
-        Ok(())
+        Ok(published)
     }
 
     async fn resolve_bot_user_id(&mut self) -> DiscordResult<NonZeroU64> {
@@ -1253,7 +1257,7 @@ mod tests {
         assert!(debug.contains("<redacted>"));
 
         let payload = payload();
-        discord.publish(&payload).await.unwrap();
+        assert!(discord.publish(&payload).await.unwrap());
 
         let requests = server.requests();
         assert_eq!(requests.len(), 5);
@@ -1328,7 +1332,7 @@ mod tests {
             ),
         ]);
         let mut discord = discord(&server, &[channel(CHANNEL_A)]);
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
 
         let requests = server.requests();
         assert_eq!(requests.len(), 3);
@@ -1368,7 +1372,7 @@ mod tests {
             ),
         ]);
         let mut discord = discord(&server, &[channel(CHANNEL_A)]);
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
 
         let requests = server.requests();
         assert_eq!(requests.len(), 5);
@@ -1392,7 +1396,7 @@ mod tests {
             vec![MockResponse::json(200, status_message(MESSAGE_A))],
         )]);
         let mut discord = stored_discord(&server, MESSAGE_A);
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
 
         let requests = server.requests();
         assert_eq!(requests.len(), 1);
@@ -1437,7 +1441,7 @@ mod tests {
             ),
         ]);
         let mut discord = stored_discord(&server, MESSAGE_A);
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
 
         let requests = server.requests();
         assert_eq!(requests.len(), 5);
@@ -1486,7 +1490,7 @@ mod tests {
             ),
         ]);
         let mut discord = stored_discord(&server, MESSAGE_A);
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
 
         let requests = server.requests();
         assert_eq!(
@@ -1533,7 +1537,7 @@ mod tests {
             ),
         ]);
         let mut discord = discord(&server, &[channel(CHANNEL_A)]);
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
 
         let requests = server.requests();
         assert_eq!(
@@ -1608,7 +1612,7 @@ mod tests {
             ],
         )]);
         let mut discord = stored_discord(&server, MESSAGE_A);
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
 
         let requests = server.requests();
         assert_eq!(requests.len(), 3);
@@ -1688,14 +1692,14 @@ mod tests {
             ),
         ]);
         let mut discord = discord(&server, &[channel(CHANNEL_A)]);
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
         assert_eq!(discord.channels[0].message_id, Some(channel(MESSAGE_A)));
         assert!(discord.channels[0].needs_pin);
 
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
         assert!(discord.channels[0].needs_pin);
 
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
         assert!(!discord.channels[0].needs_pin);
 
         let requests = server.requests();
@@ -1759,7 +1763,7 @@ mod tests {
         ]);
         let mut discord = stored_discord(&server, MESSAGE_A);
         discord.channels[0].needs_pin = true;
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
 
         let requests = server.requests();
         assert_eq!(
@@ -1819,7 +1823,7 @@ mod tests {
             ),
         ]);
         let mut discord = discord(&server, &[channel(CHANNEL_A)]);
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
 
         let requests = server.requests();
         assert_eq!(
@@ -1862,7 +1866,7 @@ mod tests {
             ),
         ]);
         let mut discord = discord(&server, &[channel(CHANNEL_A)]);
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
 
         let requests = server.requests();
         assert_eq!(
@@ -2047,7 +2051,7 @@ mod tests {
             ),
         ]);
         let mut discord = discord(&server, &[channel(CHANNEL_A), channel(CHANNEL_B)]);
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
 
         let first = server.requests();
         assert_eq!(discord.channels[0].message_id, None);
@@ -2057,7 +2061,7 @@ mod tests {
         assert!(first.iter().all(|request| !(request.method == "POST"
             && request.target == channel_target(CHANNEL_A, "/messages"))));
 
-        discord.publish(&payload()).await.unwrap();
+        assert!(discord.publish(&payload()).await.unwrap());
         let requests = server.requests();
         assert_eq!(discord.channels[0].message_id, Some(channel(MESSAGE_A)));
         assert_eq!(discord.channels[1].message_id, Some(channel(MESSAGE_B)));
@@ -2086,5 +2090,25 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn publish_returns_false_when_all_channels_fail() {
+        let forbidden = r#"{"code":50013,"message":"Missing Access"}"#;
+        let server = MockServer::start(vec![
+            user_route(),
+            route(
+                "GET",
+                channel_target(CHANNEL_A, "/pins"),
+                vec![MockResponse::json(403, forbidden)],
+            ),
+            route(
+                "GET",
+                channel_target(CHANNEL_B, "/pins"),
+                vec![MockResponse::json(403, forbidden)],
+            ),
+        ]);
+        let mut discord = discord(&server, &[channel(CHANNEL_A), channel(CHANNEL_B)]);
+        assert!(!discord.publish(&payload()).await.unwrap());
     }
 }

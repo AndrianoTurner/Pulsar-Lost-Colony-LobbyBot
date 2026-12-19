@@ -1,5 +1,7 @@
 # PULSAR: Lost Colony Lobby Bot
 
+![Three regional Discord lobby embeds](docs/embed-example.png)
+
 ## English
 
 The service monitors PULSAR: Lost Colony lobbies and publishes them to one or more Discord text channels as a status message in each channel that it edits in place. The bot can be invited to multiple Discord servers and channels; all configured channels share one bot token.
@@ -48,6 +50,8 @@ Inside systemd, the credential name is `token`, read from `CREDENTIALS_DIRECTORY
 The proxy URL has the form `http://[user:pass@]host[:port]`, with port 80 by default. URL userinfo supplies optional HTTP Basic proxy authentication; credentials are redacted from logs, errors, and diagnostics. When neither `--proxy` nor `PHOTON_PROXY` is set, the bot connects directly and ignores ambient proxy environment variables. `--proxy` takes precedence over `PHOTON_PROXY`.
 
 The bot keeps one status message per configured channel and edits it in place in that channel. After a restart it finds each channel's existing message among that channel's pinned messages (falling back to recent channel messages) and keeps it pinned; it creates a new message only after the old one is confirmed deleted. It does not use a state directory. A failure in one channel does not stop the bot from updating the other configured channels.
+
+The bot also sets its Discord status through the Gateway from the latest published counts, shown for example as `Watching 3 games · 8 players`. `games` counts all listed games across regions with available data; `players` counts human players only, excluding bots. If a human count is unknown or inconsistent, it shows `? players`. Presence updates only after a successful status-message publish. When only some regions have data, it appends `· 1 region unavailable` or `· 2 regions unavailable`; when all three regions are unavailable, it shows `Watching PULSAR: Lost Colony · lobby data unavailable`. Presence reconnects automatically, and Gateway problems do not stop channel updates.
 
 Logs go to stderr at `info` level by default; set `RUST_LOG` to adjust filtering (for example, `RUST_LOG=debug`). The bot token, proxy credentials, and Steam IDs are never logged.
 
@@ -167,6 +171,8 @@ chmod 600 /run/secrets/pulsar-discord-token
 URL прокси имеет вид `http://[user:pass@]host[:port]`; порт по умолчанию — 80. Данные в URL userinfo задают необязательную HTTP Basic-аутентификацию на прокси; учётные данные скрываются в логах, ошибках и диагностике. Если не заданы ни `--proxy`, ни `PHOTON_PROXY`, бот подключается напрямую и не учитывает посторонние переменные окружения прокси. `--proxy` имеет приоритет над `PHOTON_PROXY`.
 
 Бот ведёт по одному сообщению-статусу в каждом настроенном канале и редактирует его на месте в этом канале. После перезапуска он находит существующее сообщение в каждом канале среди закреплённых сообщений этого канала (а если его там нет — среди последних сообщений канала) и оставляет его закреплённым; новое сообщение создаётся только после подтверждённого удаления старого. Каталог состояния не используется. Сбой в одном канале не мешает боту обновлять остальные настроенные каналы.
+
+Бот также устанавливает свой статус в Discord через Gateway по последним опубликованным данным, например `Watching 3 games · 8 players`. `games` — число всех перечисленных игр по регионам с доступными данными; `players` — только живые игроки, без ботов. Если число игроков неизвестно или противоречиво, показывается `? players`. Статус обновляется только после успешной публикации сообщения-статуса. Если данные есть не по всем регионам, к статусу добавляется `· 1 region unavailable` или `· 2 regions unavailable`; если данные недоступны во всех трёх регионах, показывается `Watching PULSAR: Lost Colony · lobby data unavailable`. Presence переподключается автоматически, а проблемы Gateway не останавливают обновление каналов.
 
 Логи пишутся в stderr с уровнем `info` по умолчанию; фильтр можно изменить через `RUST_LOG` (например, `RUST_LOG=debug`). Токен бота, учётные данные прокси и Steam ID не логируются.
 
