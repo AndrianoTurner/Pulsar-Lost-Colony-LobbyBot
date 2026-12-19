@@ -27,11 +27,25 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
+      - name: Restore and save Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock', 'Cargo.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          paths: |
+            ~/.cache/nix
+          gc-max-store-size-linux: 2G
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cmd-format: nix develop -c {0}
+
       - name: Run Rust checks
         run: nix develop -c bash -ec 'cargo fmt --check; cargo clippy --locked --all-targets --all-features -- -D warnings; cargo test --locked'
 
       - name: Check flake
-        run: nix flake check
+        run: nix flake check --no-build
 
       - name: Build default package
         run: nix build .#default --no-link
