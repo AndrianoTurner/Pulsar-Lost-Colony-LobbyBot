@@ -5,10 +5,14 @@ let
 in {
   options.services.pulsar-lobby-bot = {
     enable = lib.mkEnableOption "the PULSAR Discord lobby bot";
-    webhookUrlFile = lib.mkOption {
+    tokenFile = lib.mkOption {
       type = lib.types.addCheck lib.types.externalPath
         (path: !lib.hasPrefix "${builtins.storeDir}/" (toString (/. + path)));
-      description = "Absolute path to the Discord webhook URL file outside the Nix store.";
+      description = "Absolute path to the Discord bot token file outside the Nix store.";
+    };
+    channelId = lib.mkOption {
+      type = lib.types.nonEmptyStr;
+      description = "Numeric Discord channel ID where the status message is published.";
     };
     gameVersion = lib.mkOption {
       type = lib.types.nonEmptyStr;
@@ -35,6 +39,7 @@ in {
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
       environment = {
+        CHANNEL_ID = cfg.channelId;
         GAME_VERSION = cfg.gameVersion;
       } // lib.optionalAttrs (cfg.listenAddress != null) {
         LISTEN_ADDRESS = cfg.listenAddress;
@@ -43,10 +48,8 @@ in {
       };
       serviceConfig = {
         ExecStart = lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-        LoadCredential = [ "webhook:${cfg.webhookUrlFile}" ];
+        LoadCredential = [ "token:${cfg.tokenFile}" ];
         DynamicUser = true;
-        StateDirectory = "pulsar-lobby-bot";
-        StateDirectoryMode = "0700";
         Restart = "on-failure";
         RestartSec = 10;
       };
